@@ -18,13 +18,14 @@ Features:
 """
 
 import os
+import sys
 from datetime import datetime
 import streamlit as st
-import sys
-import importlib
 
-if "data_layer" in sys.modules:
-    importlib.reload(sys.modules["data_layer"])
+# Ensure project root is on sys.path so `data_layer`, `components`, and `backend` always resolve
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
 
 from data_layer import (
     authenticate_user,

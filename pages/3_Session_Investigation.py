@@ -77,7 +77,7 @@ def render_page():
         q1, q2, q3, q4 = st.columns(4)
         with q1:
             if st.button("AI-Agent", use_container_width=True):
-                st.session_state["selected_session_id"] = "SES-AGE-01"
+                st.session_state["selected_session_id"] = "SES-AI--01"
                 st.rerun()
         with q2:
             if st.button("Bot", use_container_width=True):

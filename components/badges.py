@@ -7,21 +7,31 @@ Reusable badges, banners, and status chips for the Security Operations Dashboard
 
 import streamlit as st
 from typing import Optional
-from data_layer import CLASS_COLORS, DEMO_BANNER_TEXT, DEMO_TAG_TEXT
+from data_layer import CLASS_COLORS, DEMO_BANNER_TEXT, DEMO_TAG_TEXT, USE_MOCK, get_active_model_record
 
 def render_demo_banner():
     """
-    Renders the permanent, high-visibility DEMO MODE top banner.
-    Must appear at the top of every dashboard page.
+    Renders the top operational mode banner (LIVE BACKEND ENGINE vs MOCK DATA LAYER).
+    Appears at the top of every dashboard page.
     """
+    if not USE_MOCK:
+        active_model = get_active_model_record()
+        m_ver = active_model["version"] if active_model else "v1.0-gbdt"
+        m_algo = active_model["algorithm"] if active_model else "HistGBDT"
+        pill_html = '<span class="demo-badge-pill" style="background: rgba(46, 204, 113, 0.2); border-color: #2ECC71; color: #2ECC71;">LIVE BACKEND ENGINE</span>'
+        sub_text = f"Model: {m_algo} ({m_ver}) • Explainer: Marginal SHAP • SQLite + FastAPI Ready"
+    else:
+        pill_html = '<span class="demo-badge-pill">MOCK DATA LAYER</span>'
+        sub_text = "Model: LightGBM v1.2-eval • Explainer: TreeSHAP • RFC 5737 Test IP Space"
+
     banner_html = f"""
     <div class="demo-banner">
         <div class="demo-banner-content">
-            <span class="demo-badge-pill">MOCK DATA LAYER</span>
+            {pill_html}
             <span>{DEMO_BANNER_TEXT}</span>
         </div>
         <div class="demo-banner-sub">
-            Model: LightGBM v1.2-eval • Explainer: TreeSHAP • RFC 5737 Test IP Space
+            {sub_text}
         </div>
     </div>
     """

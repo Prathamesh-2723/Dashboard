@@ -29,7 +29,7 @@ def render_page():
     """, unsafe_allow_html=True)
 
     # Active session context badge
-    active_sess = st.session_state.get("selected_session_id", "SES-AGE-01")
+    active_sess = st.session_state.get("selected_session_id", "SES-AI--01")
     st.markdown(f"""
     <div style="background: #121A2B; border: 1px solid #1E293B; border-radius: 8px; padding: 0.6rem 0.9rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between;">
         <div style="display: flex; align-items: center; gap: 0.6rem;">

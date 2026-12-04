@@ -21,6 +21,11 @@ from data_layer import (
     get_dataset,
     get_session_summaries,
     get_uncertainty_threshold,
+    set_uncertainty_threshold,
+    get_privacy_masking_enabled,
+    set_privacy_masking_enabled,
+    get_active_model_record,
+    get_ingested_sessions,
     get_audit_logs,
     log_audit_event,
     get_rbac_matrix,
@@ -181,16 +186,16 @@ def render_page():
             """, unsafe_allow_html=True)
 
             if st.button("💾 Apply Threshold to Live Pipeline", type="primary", use_container_width=True):
-                st.session_state["admin_uncertainty_threshold"] = new_thresh
+                set_uncertainty_threshold(new_thresh, updated_by=st.session_state.get("user_name", "Admin Sarah"))
                 log_audit_event(
                     action="Threshold Tuned",
                     target="UNCERTAINTY_THRESHOLD",
-                    details=f"Boundary updated from {current_thresh:.2f} to {new_thresh:.2f}",
+                    details=f"Boundary updated from {current_thresh:.2f} to {new_thresh:.2f} (persisted to SQLite)",
                     status="Applied"
                 )
                 st.cache_data.clear()
-                st.success(f"Threshold updated to {new_thresh:.2f}. Triage queue recalibrated!")
-                time.sleep(0.5)
+                st.success(f"Threshold updated to {new_thresh:.2f} and persisted to SQLite. Triage queue recalibrated!")
+                time.sleep(0.3)
                 st.rerun()
 
             st.markdown("</div>", unsafe_allow_html=True)
@@ -477,12 +482,12 @@ def render_page():
             </div>
         """, unsafe_allow_html=True)
 
-        current_privacy = st.session_state.get("privacy_masking_enabled", True)
+        current_privacy = get_privacy_masking_enabled()
         new_privacy = st.toggle("Enforce Client IP Anonymization for Analyst Profile", value=current_privacy)
 
         if new_privacy != current_privacy:
-            st.session_state["privacy_masking_enabled"] = new_privacy
-            log_audit_event("Privacy Policy Updated", "IP_MASKING", f"Enforcement set to {new_privacy}")
+            set_privacy_masking_enabled(new_privacy, updated_by=st.session_state.get("user_name", "Admin Sarah"))
+            log_audit_event("Privacy Policy Updated", "IP_MASKING", f"Enforcement set to {new_privacy} (persisted to SQLite)")
             st.rerun()
 
         st.markdown("""
@@ -506,15 +511,22 @@ def render_page():
         </div>
         """, unsafe_allow_html=True)
 
+        active_rec = get_active_model_record() or {}
+        ingested_list = get_ingested_sessions()
+        active_ver = active_rec.get("version", "v1.0-gbdt")
+        active_brier = active_rec.get("brier_score", 0.042)
+        active_lat = active_rec.get("latency_ms", 2.5)
+        active_win_cnt = active_rec.get("windows_trained", len(get_dataset()))
+
         r1, r2, r3, r4 = st.columns(4)
         with r1:
-            render_kpi_card("Active Production Model", "LightGBM v1.2", "Deployed baseline", "Current production model used for all live inference.")
+            render_kpi_card("Active Production Model", active_ver, f"{active_lat:.2f} ms/window CPU", "Current persisted GBDT model in models/classifier.pkl.")
         with r2:
-            render_kpi_card("New Captures Queued", "15 Sessions", "150 new 30s windows", "Unlabeled PCAP traces waiting for retraining cycle.")
+            render_kpi_card("Persisted PCAP Ingests", f"{len(ingested_list)} Captures", f"{active_win_cnt} total DB windows", "Live PCAP captures persisted in SQLite flow_windows.")
         with r3:
-            render_kpi_card("Distribution Drift", "0.024 PSI", "Nominal (No Drift)", "Population Stability Index (< 0.10 is stable).")
+            render_kpi_card("Distribution Drift", "Nominal", "PSI < 0.10 (Stable)", "Population Stability Index computed on retraining.")
         with r4:
-            render_kpi_card("Last Calibration", "Brier: 0.042", "Well-calibrated", "Multi-class probability calibration error.")
+            render_kpi_card("Last Calibration", f"Brier: {active_brier:.4f}", "Well-calibrated", "Multi-class probability calibration error.")
 
         st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
 

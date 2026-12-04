@@ -8,8 +8,9 @@ configurable window slicing parameters, and live capture roadmap preview.
 """
 
 import time
+import pandas as pd
 import streamlit as st
-from data_layer import run_mock_pcap_pipeline, CLASS_COLORS
+from data_layer import run_mock_pcap_pipeline, get_ingested_sessions, format_ip, CLASS_COLORS
 from components.badges import render_demo_banner, render_demo_tag, render_pipeline_strip
 from components.cards import render_kpi_card
 
@@ -46,14 +47,16 @@ def render_page():
         input_mode = st.radio("Ingestion Method", ["Select Reference PCAP", "Upload Local PCAP File"], horizontal=True)
 
         selected_file_name = "agent_browsing_run_04.pcap"
+        uploaded_bytes = None
 
         if input_mode == "Upload Local PCAP File":
             uploaded_file = st.file_uploader("Drop PCAP file here", type=["pcap", "pcapng", "cap"])
             if uploaded_file is not None:
                 selected_file_name = uploaded_file.name
+                uploaded_bytes = uploaded_file.getvalue()
                 st.success(f"Loaded file: `{selected_file_name}` ({uploaded_file.size / 1024:.1f} KB)")
             else:
-                st.info("No file uploaded. You can choose 'Select Reference PCAP' above or upload any dummy .pcap.")
+                st.info("No file uploaded. You can choose 'Select Reference PCAP' above or upload any real .pcap / .pcapng capture.")
         else:
             selected_file_name = st.selectbox(
                 "Choose Reference Evaluation Capture:",
@@ -114,19 +117,27 @@ def render_page():
             ]
 
             for pct, text in stages:
-                time.sleep(0.35)
+                time.sleep(0.15)
                 prog_bar.progress(pct, text=text)
                 status_box.markdown(f"<div style='font-size:0.8rem; color:#94A3B8; font-family:monospace;'>{text}</div>", unsafe_allow_html=True)
 
-            results = run_mock_pcap_pipeline(
-                file_name=selected_file_name.split(" ")[0],
-                window_size=window_size,
-                min_flows=min_flows,
-                exclude_snis=exclude_snis
-            )
+            try:
+                results = run_mock_pcap_pipeline(
+                    file_name=selected_file_name.split(" ")[0],
+                    window_size=window_size,
+                    min_flows=min_flows,
+                    exclude_snis=exclude_snis,
+                    file_bytes=uploaded_bytes,
+                )
+            except Exception as exc:
+                st.error(f"PCAP parsing failed: {exc}")
+                return
 
-            st.success("✅ Analysis Complete! Telemetry and explanations successfully computed.")
+            st.session_state["last_ingested_result"] = results
+            st.success("✅ Analysis Complete! Real packet telemetry, classifier verdicts, and SQLite records saved.")
 
+        results = st.session_state.get("last_ingested_result")
+        if results:
             # Summary Card
             pred_cls = results["inferred_class"]
             c_color = CLASS_COLORS[pred_cls]
@@ -150,19 +161,38 @@ def render_page():
                 <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.5rem; margin-top: 0.8rem; background: #080D17; padding: 0.6rem; border-radius: 6px;">
                     <div><span style="color:#64748B; font-size:0.7rem;">FILE:</span><br><code style="color:#CBD5E1; font-size:0.75rem;">{results['file_name']}</code></div>
                     <div><span style="color:#64748B; font-size:0.7rem;">PACKETS:</span><br><span style="color:#F8FAFC; font-weight:600; font-size:0.85rem;">{results['total_packets']:,}</span></div>
-                    <div><span style="color:#64748B; font-size:0.7rem;">WINDOWS:</span><br><span style="color:#F8FAFC; font-weight:600; font-size:0.85rem;">{results['num_windows']} ({window_size}s each)</span></div>
+                    <div><span style="color:#64748B; font-size:0.7rem;">WINDOWS:</span><br><span style="color:#F8FAFC; font-weight:600; font-size:0.85rem;">{results['num_windows']} ({results.get('window_size_sec', 30)}s each)</span></div>
                     <div><span style="color:#64748B; font-size:0.7rem;">SESSION ID:</span><br><span style="color:#38BDF8; font-weight:600; font-size:0.85rem;">{results['generated_session_id']}</span></div>
                 </div>
-                <div class="demo-tag">demo data • offline mock execution</div>
+                <div class="demo-tag">persisted to sqlite • real pcap parser + trained gbdt</div>
             </div>
             """, unsafe_allow_html=True)
 
             # Open Investigation Action Button
             if st.button("🔍 Open Full Investigation for this PCAP", type="primary"):
-                # Map to closest matching existing mock session
-                target_sess = "SES-AGE-01" if pred_cls == "AI-AGENT" else ("SES-BOT-01" if pred_cls == "BOT" else "SES-HUM-01")
+                target_sess = results["generated_session_id"]
                 st.session_state["selected_session_id"] = target_sess
-                st.info(f"Target session {target_sess} bound to active session state. Please switch to **Session Investigation** in the sidebar.")
+                st.switch_page("pages/3_Session_Investigation.py")
+
+        # Persistent Ingestion History Table from SQLite
+        history = get_ingested_sessions()
+        if history:
+            st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+            st.markdown("**Recent Persisted PCAP Ingestions (SQLite):**")
+            hist_rows = [
+                {
+                    "Session ID": h["session_id"],
+                    "File": h["file_name"],
+                    "Client IP": format_ip(h["client_ip"]),
+                    "Packets": h["total_packets"],
+                    "Windows": h["num_windows"],
+                    "Verdict": h["inferred_class"],
+                    "Confidence": f"{h['confidence']*100:.1f}%",
+                    "Analyzed At": h["created_at"],
+                }
+                for h in history[:10]
+            ]
+            st.dataframe(pd.DataFrame(hist_rows), use_container_width=True, hide_index=True)
 
     with col_roadmap:
         # Disabled Live capture card

@@ -59,36 +59,44 @@ def render_page():
     """, unsafe_allow_html=True)
 
     eval_data = get_model_evaluation_metrics()
+    sess_acc = float(eval_data.get("session_accuracy", 0.95))
+    macro_f1 = float(eval_data.get("macro_f1", 0.95))
+    total_sess_eval = int(eval_data.get("sessions_evaluated", 60))
+    correct_sess = int(round(sess_acc * total_sess_eval))
+    mean_auc = (
+        eval_data["roc"]["auc_human"] + eval_data["roc"]["auc_bot"] + eval_data["roc"]["auc_agent"]
+    ) / 3.0
+    lat_ms = float(eval_data.get("latency_ms", 4.2))
 
     # Top-Level Performance KPIs
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         render_kpi_card(
             title="Session Accuracy (LOSO)",
-            value="95.0%",
-            subtitle="57 of 60 sessions correct",
+            value=f"{sess_acc*100:.1f}%",
+            subtitle=f"{correct_sess} of {total_sess_eval} sessions correct",
             tooltip="Evaluated strictly on held-out unseen capture sessions to prevent session leakage."
         )
     with c2:
         render_kpi_card(
             title="Macro F1-Score",
-            value="0.950",
+            value=f"{macro_f1:.3f}",
             subtitle="Balanced class metric",
             tooltip="Unweighted mean of Human, Bot, and AI-Agent F1 scores."
         )
     with c3:
         render_kpi_card(
             title="Mean ROC AUC",
-            value="0.982",
+            value=f"{mean_auc:.3f}",
             subtitle="One-vs-Rest AUC average",
             tooltip="Area under the multi-class Receiver Operating Characteristic curve."
         )
     with c4:
         render_kpi_card(
             title="CPU Inference Latency",
-            value="4.2 ms",
+            value=f"{lat_ms:.2f} ms",
             subtitle="Per 30-second window",
-            tooltip="Feature extraction and tree scoring duration on a single CPU core."
+            tooltip="Measured single-window tree scoring duration on standard CPU."
         )
 
     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)

@@ -1,0 +1,90 @@
+[
+  {
+    "id": "kb_agent_vs_bot",
+    "mitre_id": "T1059.007",
+    "mitre_name": "Command and Scripting Interpreter: JavaScript",
+    "mitre_tactic": "Execution",
+    "target_classes": ["AI-AGENT"],
+    "keywords": ["ai agent", "bot", "difference", "playwright", "puppeteer", "headless", "llm", "reasoning", "pause", "burstiness", "javascript", "dom"],
+    "mitre_snippet": "Adversaries and autonomous agents leverage headless browser environments (Playwright, Puppeteer, Selenium) and JavaScript execution engines to automate interactive web navigation, DOM parsing, and multi-step form submission.",
+    "diagnostic_template": "Autonomous AI browsing agents separate from classical scripted bots across three empirical dimensions: (1) high burstiness caused by clustered DOM-rendering requests followed by multi-second LLM token-generation pauses (mean_gap typically 3.5s–9.5s), (2) moderate concurrent connections (2–5 parallel flows) spawned by a headless browser engine rather than single-threaded loops, and (3) intermediate timing entropy reflecting variable LLM reasoning latency rather than sub-second deterministic polling.",
+    "mitigation": "Deploy behavioral flow rate-limiting on high-burstiness sessions, enforce WebAuthn/passkey step-up challenges on sensitive checkout or API endpoints, and monitor outbound correlation toward LLM inference gateways."
+  },
+  {
+    "id": "kb_human_counterfactual",
+    "mitre_id": "T1071.001",
+    "mitre_name": "Application Layer Protocol: Web Protocols",
+    "mitre_tactic": "Command and Control",
+    "target_classes": ["AI-AGENT", "BOT", "HUMAN"],
+    "keywords": ["human", "look human", "counterfactual", "mimic", "flip", "evade", "blending", "cadence", "concurrency", "entropy", "media"],
+    "mitre_snippet": "Adversaries blend automated command-and-control or scraping traffic with legitimate user activity by adopting standard browser HTTP/2 request cadence, injecting stochastic delays, and mimicking client-side asset prefetching.",
+    "diagnostic_template": "To shift a non-human flow across the classifier's HUMAN decision boundary (p >= 0.65), counterfactual optimization indicates that an operator would need to: (1) elevate peak parallel connections (concurrent_flows_max >= 11) via multi-origin CDN asset fetching, (2) raise timing_entropy above 2.9 with broad cognitive pause dispersion (std_gap >= 2.2s), and (3) substantially raise inbound media downloads (in_out_ratio >= 6.0x).",
+    "mitigation": "Combine multi-dimensional behavioral features (concurrency + byte ratio + timing entropy) rather than relying on single-feature thresholds, making adversarial mimicry economically expensive in bandwidth and compute."
+  },
+  {
+    "id": "kb_top_features",
+    "mitre_id": "T1595.002",
+    "mitre_name": "Active Scanning: Vulnerability Scanning",
+    "mitre_tactic": "Reconnaissance",
+    "target_classes": ["BOT", "AI-AGENT", "HUMAN"],
+    "keywords": ["features", "matter most", "important", "shap", "global", "entropy", "burstiness", "concurrency", "weights", "ranking"],
+    "mitre_snippet": "Temporal cadence, connection concurrency, and inter-arrival flow variance serve as primary behavioral signatures when distinguishing automated reconnaissance scanners and web agents from organic manual browsing.",
+    "diagnostic_template": "Across our behavioral classifier, global feature attribution consistently ranks temporal dynamics and multiplexing highest: timing_entropy separates deterministic loops from organic randomness, concurrent_flows_max distinguishes full multi-tab browsers from single-threaded scripts, and burstiness isolates LLM step-reasoning pauses from continuous reading. Transport byte ratios (in_out_ratio) and endpoint diversity (unique_dst_ips) provide strong corroborating signal.",
+    "mitigation": "Preserve full passive NetFlow/PCAP temporal metadata (microsecond timestamps, directional byte counts, flow concurrency) at ingress sensors without requiring TLS payload decryption."
+  },
+  {
+    "id": "kb_exfiltration",
+    "mitre_id": "T1020",
+    "mitre_name": "Automated Exfiltration",
+    "mitre_tactic": "Exfiltration",
+    "target_classes": ["AI-AGENT", "BOT"],
+    "keywords": ["attack", "techniques", "mitre", "exfiltration", "scraping", "harvesting", "consistent", "threat", "known", "data"],
+    "mitre_snippet": "Adversaries use automated scripts or autonomous agents to systematically collect, aggregate, and exfiltrate sensitive web records or proprietary catalog data without human browsing overhead.",
+    "diagnostic_template": "Structured periodic bursts targeting specific application endpoints with low media download overhead (low in_out_ratio) and restricted destination diversity (low unique_dst_ips) align with MITRE ATT&CK T1020 (Automated Exfiltration) and T1071.001 (Web Protocols). When paired with multi-second reasoning pauses, this indicates an LLM-assisted data harvesting agent.",
+    "mitigation": "Apply per-session pagination quotas, inspect abnormal API-to-media byte ratios, and quarantine RFC client subnets showing sustained automated harvesting trajectories."
+  },
+  {
+    "id": "kb_credential_stuffing",
+    "mitre_id": "T1110.004",
+    "mitre_name": "Brute Force: Credential Stuffing",
+    "mitre_tactic": "Credential Access",
+    "target_classes": ["BOT"],
+    "keywords": ["login", "credential", "password", "brute force", "spray", "stuffing", "auth", "sso", "script", "curl", "loop"],
+    "mitre_snippet": "Adversaries execute high-cadence scripted login attempts using breached credential pairs over single-threaded or pooled HTTP clients against SSO and authentication endpoints.",
+    "diagnostic_template": "Deterministic sub-second request intervals (std_gap < 0.08s, timing_entropy < 0.5), single-threaded concurrency (concurrent_flows_max <= 2), and minimal inbound payload volume (in_out_ratio < 2.0x) strongly match synchronous credential stuffing or scripted polling loops.",
+    "mitigation": "Enforce exponential account lockout after 5 failed authentication attempts, mandate MFA on SSO endpoints, and block low-entropy automated flows at the ingress gateway."
+  },
+  {
+    "id": "kb_tls_encrypted",
+    "mitre_id": "T1573.002",
+    "mitre_name": "Encrypted Channel: Asymmetric Cryptography",
+    "mitre_tactic": "Command and Control",
+    "target_classes": ["AI-AGENT", "BOT", "HUMAN"],
+    "keywords": ["tls", "ssl", "encrypted", "ja3", "sni", "https", "dpi", "decryption", "privacy", "payload", "blindbox"],
+    "mitre_snippet": "Adversaries employ standard TLS/HTTPS encryption to conceal command-and-control and automated scraping payloads from traditional signature-based Deep Packet Inspection.",
+    "diagnostic_template": "Even when 95%+ of traffic is encrypted over TLS 1.3 (high pct_tls), passive behavioral flow analysis requires zero payload decryption. Unencrypted handshake metadata (SNI counts, JA3 cipher ordering) combined with timing entropy, burstiness, and directional byte ratios exposes automated agents while preserving end-user privacy.",
+    "mitigation": "Deploy passive metadata sensors at network egress points and correlate JA3 client diversity with temporal flow entropy rather than performing invasive TLS MITM interception."
+  },
+  {
+    "id": "kb_adversarial_evasion",
+    "mitre_id": "T1027",
+    "mitre_name": "Obfuscated Files or Information / Behavioral Evasion",
+    "mitre_tactic": "Defense Evasion",
+    "target_classes": ["AI-AGENT", "BOT"],
+    "keywords": ["evasion", "jitter", "delay", "shuffle", "adversarial", "perturbation", "stability", "spearman", "bypass", "fool"],
+    "mitre_snippet": "Sophisticated adversaries inject randomized timing jitter, reorder TLS cipher extensions, or intentionally mimic legitimate browser feature profiles to evade behavioral ML detectors.",
+    "diagnostic_template": "Adversarial timing jitter can inflate timing_entropy and std_gap, reducing classifier confidence. However, multi-feature coupling ensures that timing perturbation alone rarely eliminates concurrency and in/out payload discrepancies. Monitoring explanation stability (Spearman rank correlation) detects when an attacker is actively probing or perturbing the decision boundary.",
+    "mitigation": "Route low-confidence sessions below the dynamic uncertainty threshold (default 0.65) to human Tier-2 analysts and periodically retrain the classifier with adversarial jitter-augmented samples."
+  },
+  {
+    "id": "kb_uncertainty_triage",
+    "mitre_id": "T1036",
+    "mitre_name": "Masquerading",
+    "mitre_tactic": "Defense Evasion",
+    "target_classes": ["AI-AGENT", "BOT", "HUMAN"],
+    "keywords": ["uncertain", "confidence", "threshold", "review", "borderline", "ambiguous", "false positive", "triage", "unknown", "zero-day"],
+    "mitre_snippet": "Ambiguous or novel traffic patterns that blend human interaction with automated tooling may sit near classifier decision boundaries, resembling masquerading or zero-day agent frameworks.",
+    "diagnostic_template": "When the classifier's top posterior probability drops below the configured uncertainty threshold (default 0.65), the pipeline refuses to issue a blind high-confidence verdict and flags the window as UNCERTAIN for human-in-the-loop analyst review. This provides lightweight zero-day resilience on standard CPU hardware.",
+    "mitigation": "Inspect per-window probability timelines and local SHAP attributions in Session Investigation, then escalate verified novel traces into the offline retraining queue."
+  }
+]
