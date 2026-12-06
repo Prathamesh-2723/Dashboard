@@ -173,20 +173,25 @@ def render_session_state_badge(state: str) -> str:
     )
 
 
-def render_mode_badge(mode: str, supports_real_blocking: bool) -> str:
-    """Honestly distinguishes Passive Monitoring (Alert-Only) from Inline Prevention / Replay."""
+def render_mode_badge(mode: str, supports_real_blocking: bool, os_interception_active: bool = False) -> str:
+    """Honestly distinguishes Passive Monitoring, Simulation/Replay, Isolated Gateway, and Real OS Inline Prevention."""
     m = str(mode).upper()
+    if os_interception_active and supports_real_blocking:
+        return (
+            '<span class="idps-state-pill" style="color:#2ECC71; background:rgba(46,204,113,0.14); border-color:rgba(46,204,113,0.6);">'
+            "MODE 3: REAL INLINE PREVENTION (WINDIVERT OS ACTIVE)</span>"
+        )
     if not supports_real_blocking or m == "PASSIVE_MONITORING":
         return (
             '<span class="idps-state-pill" style="color:#F5A623; background:rgba(245,166,35,0.12); border-color:rgba(245,166,35,0.5);">'
-            "PASSIVE MONITORING (ALERT-ONLY • NO WIRE BLOCKING)</span>"
+            "MODE 1: PASSIVE MONITORING (ALERT-ONLY • NO WIRE BLOCKING)</span>"
         )
-    if m == "PCAP_REPLAY":
+    if m in ("PCAP_REPLAY", "SIMULATION_REPLAY"):
         return (
             '<span class="idps-state-pill" style="color:#38BDF8; background:rgba(56,189,248,0.12); border-color:rgba(56,189,248,0.5);">'
-            "PCAP REPLAY • ISOLATED INLINE GATEWAY ACTIVE</span>"
+            "MODE 2: SIMULATION / PCAP REPLAY (ISOLATED GATEWAY • NOT OS-LEVEL)</span>"
         )
     return (
-        '<span class="idps-state-pill" style="color:#2ECC71; background:rgba(46,204,113,0.12); border-color:rgba(46,204,113,0.5);">'
-        "INLINE PREVENTION GATEWAY ACTIVE</span>"
+        '<span class="idps-state-pill" style="color:#A78BFA; background:rgba(139,92,246,0.12); border-color:rgba(139,92,246,0.5);">'
+        "ISOLATED INLINE GATEWAY (TEST HARNESS • NOT HOST-WIDE OS)</span>"
     )

@@ -213,6 +213,94 @@ def _render_live_session_investigation(curr_role: str):
             st.success("No malicious rules or threat indicators matched for this session.")
 
 
+def _render_packet_investigation_view(curr_role: str):
+    """Inspect ALL recorded packet observations (allowed, held, released, dropped, blocked, malformed) + lifecycle history."""
+    from backend.database import get_packet_metadata_db, get_packet_lifecycle_db
+
+    st.markdown(
+        '<div class="soc-card"><div class="soc-card-title"><span>MANDATORY PACKET OBSERVATION &amp; LIFECYCLE INSPECTOR</span>'
+        '<span style="color:#38BDF8;">Includes Forwarded, Held, Dropped &amp; Blocked Traffic</span></div></div>',
+        unsafe_allow_html=True,
+    )
+
+    fc1, fc2, fc3, fc4 = st.columns(4)
+    with fc1:
+        f_outcome = st.selectbox(
+            "Final Outcome:",
+            ["ALL", "FORWARDED", "RELEASED", "HELD", "DROPPED", "REJECTED_BLOCKED", "PASSIVE_ALERT_ONLY", "FORWARD_FAILED", "OBSERVED"],
+            key="pkt_f_outcome",
+        )
+    with fc2:
+        f_parse = st.selectbox("Parsing Status:", ["ALL", "PARSED", "MALFORMED", "DECODE_FAILED"], key="pkt_f_parse")
+    with fc3:
+        f_proto = st.selectbox("Protocol:", ["ALL", "TCP", "UDP", "ICMP"], key="pkt_f_proto")
+    with fc4:
+        f_sess = st.text_input("Filter Session ID:", placeholder="SES-RT-...", key="pkt_f_sess")
+
+    fc5, fc6, fc7, fc8 = st.columns(4)
+    with fc5:
+        f_flow = st.text_input("Filter Flow ID:", placeholder="FLW-...", key="pkt_f_flow")
+    with fc6:
+        f_src = st.text_input("Filter Source IP:", placeholder="203.0.113.", key="pkt_f_src")
+    with fc7:
+        f_dst = st.text_input("Filter Destination IP:", placeholder="198.51.100.", key="pkt_f_dst")
+    with fc8:
+        f_rule = st.text_input("Filter Matched Rule ID:", placeholder="RULE-001", key="pkt_f_rule")
+
+    pkts = get_packet_metadata_db(
+        session_id=f_sess.strip() or None,
+        flow_id=f_flow.strip() or None,
+        disposition=None if f_outcome == "ALL" else f_outcome,
+        src_ip=f_src.strip() or None,
+        dst_ip=f_dst.strip() or None,
+        protocol=f_proto,
+        matched_rule_id=f_rule.strip() or None,
+        parsing_status=f_parse,
+        limit=250,
+    )
+
+    if not pkts:
+        st.info("No recorded packet observations match the current filters.")
+        return
+
+    rows = [
+        {
+            "Observation ID": p["observation_id"],
+            "Time": time.strftime("%H:%M:%S", time.localtime(p["timestamp"])) if p["timestamp"] else "",
+            "Mode": p["operating_mode"],
+            "Source": f"{format_ip(p['src_ip'], role=curr_role)}:{p['src_port']}",
+            "Destination": f"{p['dst_ip']}:{p['dst_port']}",
+            "Proto": p["protocol"],
+            "Len": p["length"],
+            "Parse": p["parsing_status"],
+            "Initial": p["initial_inspection_result"],
+            "Final Outcome": p["final_outcome"],
+            "Rule": p["matched_rule_id"] or "—",
+            "Latency (ms)": p["processing_latency_ms"],
+            "Hold (ms)": p["hold_duration_ms"],
+            "Raw PCAP": f"{p['raw_pcap_file']}@{p['raw_pcap_offset']}" if p["raw_pcap_file"] else "—",
+            "Session ID": p["session_id"],
+        }
+        for p in pkts
+    ]
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    sel_obs = st.selectbox("Inspect Append-Only Lifecycle History for Observation ID:", [p["observation_id"] for p in pkts], key="pkt_sel_obs")
+    events = get_packet_lifecycle_db(sel_obs)
+    if events:
+        st.markdown(f"**Lifecycle Transition History (`{sel_obs}`):**")
+        lc_rows = [
+            {
+                "Timestamp": time.strftime("%H:%M:%S", time.localtime(e["timestamp"])) + f".{int((e['timestamp']%1)*1000):03d}",
+                "State": e["event_state"],
+                "Actor": e["actor"],
+                "Reason": e["reason"],
+            }
+            for e in events
+        ]
+        st.dataframe(pd.DataFrame(lc_rows), use_container_width=True, hide_index=True)
+
+
 def render_page():
     render_demo_banner()
     render_pipeline_strip()
@@ -235,11 +323,11 @@ def render_page():
     )
 
     default_mode = st.session_state.get("investigation_source_mode", "Historical PCAP Session")
-    mode_opts = ["Live Real-Time IDPS Session", "Historical PCAP Session"]
+    mode_opts = ["Live Real-Time IDPS Session", "Packet Investigation View (All Recorded)", "Historical PCAP Session"]
     inv_mode = st.radio(
         "Investigation Source:",
         mode_opts,
-        index=mode_opts.index(default_mode) if default_mode in mode_opts else 1,
+        index=mode_opts.index(default_mode) if default_mode in mode_opts else 2,
         horizontal=True,
         key="inv_source_radio",
     )
@@ -247,6 +335,9 @@ def render_page():
 
     if inv_mode == "Live Real-Time IDPS Session":
         _render_live_session_investigation(curr_role)
+        return
+    if inv_mode == "Packet Investigation View (All Recorded)":
+        _render_packet_investigation_view(curr_role)
         return
 
     # Manage active session state

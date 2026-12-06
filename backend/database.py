@@ -743,12 +743,18 @@ class PacketMetadataRecord(Base):
     __tablename__ = "rt_packet_metadata"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    observation_id = Column(String(64), unique=True, index=True, nullable=True)
     packet_id = Column(String(64), index=True, nullable=False)
     session_id = Column(String(64), index=True, default="")
     flow_id = Column(String(64), index=True, default="")
     timestamp = Column(Float, index=True, nullable=False)
-    src_ip = Column(String(64), nullable=False)
-    dst_ip = Column(String(64), nullable=False)
+    acquisition_source = Column(String(32), default="direct")
+    operating_mode = Column(String(32), default="")
+    raw_pcap_file = Column(String(255), default="")
+    raw_pcap_offset = Column(Integer, default=0)
+    raw_pcap_length = Column(Integer, default=0)
+    src_ip = Column(String(64), index=True, nullable=False)
+    dst_ip = Column(String(64), index=True, nullable=False)
     src_port = Column(Integer, default=0)
     dst_port = Column(Integer, default=0)
     protocol = Column(String(16), default="TCP")
@@ -757,15 +763,31 @@ class PacketMetadataRecord(Base):
     tcp_flags = Column(String(32), default="")
     sni = Column(String(255), default="")
     is_encrypted = Column(Boolean, default=False)
+    parsing_status = Column(String(32), default="PARSED")
+    parsing_error = Column(Text, default="")
+    initial_inspection_result = Column(String(32), default="PENDING")
     disposition = Column(String(32), index=True, default="OBSERVED")
+    final_outcome = Column(String(32), index=True, default="OBSERVED")
+    matched_rule_id = Column(String(64), default="")
+    incident_id = Column(String(64), default="")
     disposition_reason = Column(Text, default="")
+    enforcement_timestamp = Column(Float, nullable=True)
+    processing_latency_ms = Column(Float, default=0.0)
+    hold_duration_ms = Column(Float, default=0.0)
+    real_enforcement_capable = Column(Boolean, default=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "observation_id": self.observation_id or self.packet_id,
             "packet_id": self.packet_id,
             "session_id": self.session_id,
             "flow_id": self.flow_id,
             "timestamp": self.timestamp,
+            "acquisition_source": self.acquisition_source or "",
+            "operating_mode": self.operating_mode or "",
+            "raw_pcap_file": self.raw_pcap_file or "",
+            "raw_pcap_offset": int(self.raw_pcap_offset or 0),
+            "raw_pcap_length": int(self.raw_pcap_length or 0),
             "src_ip": self.src_ip,
             "dst_ip": self.dst_ip,
             "src_port": self.src_port,
@@ -776,8 +798,45 @@ class PacketMetadataRecord(Base):
             "tcp_flags": self.tcp_flags,
             "sni": self.sni,
             "is_encrypted": bool(self.is_encrypted),
+            "parsing_status": self.parsing_status or "PARSED",
+            "parsing_error": self.parsing_error or "",
+            "initial_inspection_result": self.initial_inspection_result or "",
             "disposition": self.disposition,
+            "final_outcome": self.final_outcome or self.disposition,
+            "matched_rule_id": self.matched_rule_id or "",
+            "incident_id": self.incident_id or "",
             "disposition_reason": self.disposition_reason,
+            "enforcement_timestamp": self.enforcement_timestamp,
+            "processing_latency_ms": round(float(self.processing_latency_ms or 0.0), 4),
+            "hold_duration_ms": round(float(self.hold_duration_ms or 0.0), 3),
+            "real_enforcement_capable": bool(self.real_enforcement_capable),
+        }
+
+
+class PacketLifecycleRecord(Base):
+    """Append-only packet state transition & enforcement history (never duplicates observations)."""
+
+    __tablename__ = "rt_packet_lifecycle"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    observation_id = Column(String(64), index=True, nullable=False)
+    packet_id = Column(String(64), index=True, default="")
+    session_id = Column(String(64), index=True, default="")
+    event_state = Column(String(32), index=True, nullable=False)
+    timestamp = Column(Float, index=True, nullable=False)
+    reason = Column(Text, default="")
+    actor = Column(String(64), default="IDPSEngine")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "observation_id": self.observation_id,
+            "packet_id": self.packet_id,
+            "session_id": self.session_id,
+            "event_state": self.event_state,
+            "timestamp": self.timestamp,
+            "reason": self.reason,
+            "actor": self.actor,
         }
 
 
@@ -1073,16 +1132,83 @@ def get_enforcement_decisions_db(session_id: Optional[str] = None, limit: int = 
         session.close()
 
 
-def get_packet_metadata_db(session_id: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
+def get_packet_metadata_db(
+    session_id: Optional[str] = None,
+    flow_id: Optional[str] = None,
+    disposition: Optional[str] = None,
+    src_ip: Optional[str] = None,
+    dst_ip: Optional[str] = None,
+    protocol: Optional[str] = None,
+    matched_rule_id: Optional[str] = None,
+    parsing_status: Optional[str] = None,
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
     session = SessionLocal()
     try:
         q = session.query(PacketMetadataRecord)
         if session_id:
             q = q.filter_by(session_id=session_id)
+        if flow_id:
+            q = q.filter_by(flow_id=flow_id)
+        if disposition:
+            q = q.filter(PacketMetadataRecord.final_outcome == disposition.upper())
+        if src_ip:
+            q = q.filter(PacketMetadataRecord.src_ip.contains(src_ip))
+        if dst_ip:
+            q = q.filter(PacketMetadataRecord.dst_ip.contains(dst_ip))
+        if protocol and protocol.upper() != "ALL":
+            q = q.filter(PacketMetadataRecord.protocol == protocol.upper())
+        if matched_rule_id:
+            q = q.filter(PacketMetadataRecord.matched_rule_id == matched_rule_id)
+        if parsing_status and parsing_status.upper() != "ALL":
+            q = q.filter(PacketMetadataRecord.parsing_status == parsing_status.upper())
         rows = q.order_by(desc(PacketMetadataRecord.id)).limit(limit).all()
         return [r.to_dict() for r in rows]
     finally:
         session.close()
+
+
+def get_packet_lifecycle_db(observation_id: str) -> List[Dict[str, Any]]:
+    session = SessionLocal()
+    try:
+        rows = (
+            session.query(PacketLifecycleRecord)
+            .filter_by(observation_id=observation_id)
+            .order_by(PacketLifecycleRecord.id.asc())
+            .all()
+        )
+        return [r.to_dict() for r in rows]
+    finally:
+        session.close()
+
+
+def ensure_rt_schema_migrations(db_engine=None) -> None:
+    """Safely adds any newly introduced columns to existing SQLite tables without dropping data."""
+    target_engine = db_engine or engine
+    Base.metadata.create_all(bind=target_engine)
+    needed_cols = [
+        ("observation_id", "VARCHAR(64)"),
+        ("acquisition_source", "VARCHAR(32) DEFAULT 'direct'"),
+        ("operating_mode", "VARCHAR(32) DEFAULT ''"),
+        ("raw_pcap_file", "VARCHAR(255) DEFAULT ''"),
+        ("raw_pcap_offset", "INTEGER DEFAULT 0"),
+        ("raw_pcap_length", "INTEGER DEFAULT 0"),
+        ("parsing_status", "VARCHAR(32) DEFAULT 'PARSED'"),
+        ("parsing_error", "TEXT DEFAULT ''"),
+        ("initial_inspection_result", "VARCHAR(32) DEFAULT 'PENDING'"),
+        ("final_outcome", "VARCHAR(32) DEFAULT 'OBSERVED'"),
+        ("matched_rule_id", "VARCHAR(64) DEFAULT ''"),
+        ("incident_id", "VARCHAR(64) DEFAULT ''"),
+        ("enforcement_timestamp", "FLOAT"),
+        ("processing_latency_ms", "FLOAT DEFAULT 0.0"),
+        ("hold_duration_ms", "FLOAT DEFAULT 0.0"),
+        ("real_enforcement_capable", "BOOLEAN DEFAULT 0"),
+    ]
+    with target_engine.begin() as conn:
+        existing = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(rt_packet_metadata)").fetchall()}
+        for col_name, col_def in needed_cols:
+            if col_name not in existing:
+                conn.exec_driver_sql(f"ALTER TABLE rt_packet_metadata ADD COLUMN {col_name} {col_def}")
 
 
 def get_blocked_entities_db(active_only: bool = True, limit: int = 200) -> List[Dict[str, Any]]:
@@ -1124,5 +1250,6 @@ def prune_packet_metadata_retention(max_rows: int = 50000) -> int:
         session.close()
 
 
-# Auto-initialize tables on module import
+# Auto-initialize tables and non-destructive schema migrations on module import
 init_backend_db()
+ensure_rt_schema_migrations()

@@ -695,6 +695,64 @@ async def api_idps_stop_capture(current_user: Dict[str, Any] = Depends(get_curre
     return {"stopped": True}
 
 
+@app.post("/api/v1/idps/emergency-stop", tags=["Real-Time IDPS"])
+async def api_idps_emergency_stop(admin_user: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=False)
+    res = eng.emergency_stop()
+    append_audit_log("IDPS Emergency Stop", "IDPSEngine", "Emergency stop triggered via API", "Stopped", admin_user["name"], "Admin")
+    return res
+
+
+@app.get("/api/v1/idps/packets", tags=["Real-Time IDPS"])
+async def api_idps_packets(
+    session_id: Optional[str] = Query(default=None),
+    flow_id: Optional[str] = Query(default=None),
+    disposition: Optional[str] = Query(default=None),
+    src_ip: Optional[str] = Query(default=None),
+    dst_ip: Optional[str] = Query(default=None),
+    protocol: Optional[str] = Query(default=None),
+    matched_rule_id: Optional[str] = Query(default=None),
+    parsing_status: Optional[str] = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=1000),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    from backend.database import get_packet_metadata_db
+    role = current_user["role"]
+    pkts = get_packet_metadata_db(
+        session_id=session_id,
+        flow_id=flow_id,
+        disposition=disposition,
+        src_ip=src_ip,
+        dst_ip=dst_ip,
+        protocol=protocol,
+        matched_rule_id=matched_rule_id,
+        parsing_status=parsing_status,
+        limit=limit,
+    )
+    for p in pkts:
+        p["src_ip"] = mask_ip_for_role(p["src_ip"], role)
+    return {"total": len(pkts), "packets": pkts}
+
+
+@app.get("/api/v1/idps/packets/{observation_id}/lifecycle", tags=["Real-Time IDPS"])
+async def api_idps_packet_lifecycle(
+    observation_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    from backend.database import get_packet_lifecycle_db
+    events = get_packet_lifecycle_db(observation_id)
+    return {"observation_id": observation_id, "events": events}
+
+
+@app.get("/api/v1/idps/captures", tags=["Real-Time IDPS"])
+async def api_idps_captures(admin_user: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    return {
+        "files": eng.recorder.pcap_writer.list_files(),
+        "stats": eng.recorder.pcap_writer.get_stats(),
+    }
+
+
 @app.get("/api/v1/idps/rules", tags=["Admin Policy Management"])
 async def api_idps_list_rules(admin_user: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
     eng = get_idps_engine(auto_start=True)

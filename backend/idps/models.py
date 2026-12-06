@@ -16,9 +16,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 class OperationMode(str, Enum):
-    """Explicit operational modes distinguishing passive observation from inline enforcement."""
+    """Explicit operational modes distinguishing passive observation, simulation/replay, and OS inline enforcement."""
 
     PASSIVE_MONITORING = "PASSIVE_MONITORING"
+    SIMULATION_REPLAY = "SIMULATION_REPLAY"
+    REAL_INLINE_PREVENTION = "REAL_INLINE_PREVENTION"
+    # Backwards-compatible aliases preserved for existing tests/API clients
     INLINE_PREVENTION = "INLINE_PREVENTION"
     PCAP_REPLAY = "PCAP_REPLAY"
 
@@ -116,14 +119,19 @@ class EnforcementScope(str, Enum):
 
 
 class PacketDisposition(str, Enum):
-    """Tracks the exact fate of every observed packet for forensic accuracy."""
+    """Tracks the exact lifecycle state & final enforcement outcome of every observed packet."""
 
     OBSERVED = "OBSERVED"
-    FORWARDED = "FORWARDED"
+    INSPECTING = "INSPECTING"
+    HELD = "HELD"
     BUFFERED = "BUFFERED"
     RELEASED = "RELEASED"
+    FORWARDED = "FORWARDED"
     DROPPED = "DROPPED"
+    REJECTED = "REJECTED"
     REJECTED_BLOCKED = "REJECTED_BLOCKED"
+    FORWARD_FAILED = "FORWARD_FAILED"
+    ENFORCEMENT_FAILED = "ENFORCEMENT_FAILED"
     PASSIVE_ALERT_ONLY = "PASSIVE_ALERT_ONLY"
 
 
@@ -204,6 +212,25 @@ class LivePacket:
     is_encrypted: bool = False
     malformed: bool = False
     malformed_reason: Optional[str] = None
+    # Mandatory observation & interception metadata
+    observation_id: str = field(default_factory=lambda: f"OBS-{uuid.uuid4().hex[:12].upper()}")
+    acquisition_source: str = "direct"
+    operating_mode: str = "INLINE_PREVENTION"
+    parsing_status: str = "PARSED"  # PARSED | MALFORMED | DECODE_FAILED
+    parsing_error: Optional[str] = None
+    raw_pcap_file: str = ""
+    raw_pcap_offset: int = 0
+    raw_pcap_length: int = 0
+    initial_inspection_result: str = "PENDING"  # NORMAL | SUSPICIOUS | CONFIRMED_THREAT | BLOCKED_EARLY
+    matched_rule_id: str = ""
+    incident_id: str = ""
+    enforcement_timestamp: Optional[float] = None
+    processing_latency_ms: float = 0.0
+    held_since: Optional[float] = None
+    hold_duration_ms: float = 0.0
+    real_enforcement_capable: bool = False
+    # Actual OS interception handle (e.g., pydivert.Packet) when intercepted inline via WinDivert
+    intercept_handle: Any = field(default=None, repr=False)
     # Assigned during pipeline routing
     flow_id: Optional[str] = None
     session_id: Optional[str] = None
@@ -229,8 +256,14 @@ class LivePacket:
 
     def to_metadata_dict(self) -> Dict[str, Any]:
         return {
+            "observation_id": self.observation_id,
             "packet_id": self.packet_id,
             "timestamp": round(self.timestamp, 6),
+            "acquisition_source": self.acquisition_source,
+            "operating_mode": self.operating_mode,
+            "raw_pcap_file": self.raw_pcap_file,
+            "raw_pcap_offset": self.raw_pcap_offset,
+            "raw_pcap_length": self.raw_pcap_length,
             "src_ip": self.src_ip,
             "dst_ip": self.dst_ip,
             "src_port": self.src_port,
@@ -245,10 +278,20 @@ class LivePacket:
             "is_tls": self.is_tls,
             "is_encrypted": self.is_encrypted,
             "malformed": self.malformed,
+            "parsing_status": self.parsing_status,
+            "parsing_error": self.parsing_error or "",
+            "initial_inspection_result": self.initial_inspection_result,
             "flow_id": self.flow_id or "",
             "session_id": self.session_id or "",
             "disposition": self.disposition.value,
+            "final_outcome": self.disposition.value,
+            "matched_rule_id": self.matched_rule_id,
+            "incident_id": self.incident_id,
             "disposition_reason": self.disposition_reason,
+            "enforcement_timestamp": self.enforcement_timestamp,
+            "processing_latency_ms": round(float(self.processing_latency_ms), 4),
+            "hold_duration_ms": round(float(self.hold_duration_ms), 3),
+            "real_enforcement_capable": bool(self.real_enforcement_capable),
         }
 
 

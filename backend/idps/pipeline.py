@@ -45,10 +45,13 @@ from backend.idps.enforcement import (
     EnforcementAdapter,
     InlineTestGatewayAdapter,
     LiveInterfaceCaptureSource,
+    LocalSocketInlineProxy,
     OSInlineEnforcementProbe,
     PCAPReplaySource,
     PassiveMonitorAdapter,
+    WinDivertGatewayAdapter,
 )
+from backend.idps.recorder import DEFAULT_CAPTURE_DIR, PacketRecordingPipeline
 from backend.idps.models import (
     AutomationPolicy,
     BufferConfig,
@@ -87,6 +90,9 @@ class IDPSEngine:
         num_workers: int = 4,
         max_queue_per_worker: int = 4096,
         enable_db_writer: bool = True,
+        enable_recording: Optional[bool] = None,
+        enable_raw_pcap: bool = True,
+        capture_dir: str = DEFAULT_CAPTURE_DIR,
         load_persisted_rules: bool = True,
         ml_eval_interval_sec: float = 2.0,
         shap_explainer_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
@@ -97,6 +103,8 @@ class IDPSEngine:
             self.adapter = adapter
         elif mode == OperationMode.PASSIVE_MONITORING:
             self.adapter = PassiveMonitorAdapter()
+        elif mode == OperationMode.REAL_INLINE_PREVENTION:
+            self.adapter = WinDivertGatewayAdapter(allow_os_interception=False)
         else:
             self.adapter = InlineTestGatewayAdapter()
 
@@ -124,9 +132,14 @@ class IDPSEngine:
         if load_persisted_rules:
             self._init_rules_from_db()
 
-        # Async batched DB writer (off critical path)
+        # Async batched DB writer (sessions/flows/incidents/decisions) + Mandatory Packet Recorder
         self.enable_db_writer = enable_db_writer
+        self.enable_recording = enable_db_writer if enable_recording is None else bool(enable_recording)
         self.db_writer = AsyncDatabaseWriter()
+        self.recorder = PacketRecordingPipeline(
+            capture_dir=capture_dir,
+            enable_raw_pcap=enable_raw_pcap,
+        )
 
         # Sharded worker queues (ordered per session, concurrent across independent sessions)
         self.num_workers = max(1, int(num_workers))
@@ -147,6 +160,7 @@ class IDPSEngine:
         # Active acquisition sources
         self._replay_source: Optional[PCAPReplaySource] = None
         self._live_source: Optional[LiveInterfaceCaptureSource] = None
+        self._windivert_adapter: Optional[WinDivertGatewayAdapter] = None
 
         # SOC Analyst live alerts & incidents ring buffer
         self._alerts_lock = threading.RLock()
@@ -165,6 +179,8 @@ class IDPSEngine:
         self._in_bytes_total: int = 0
         self._out_bytes_total: int = 0
         self._latencies_ms: Deque[float] = deque(maxlen=2000)
+        self._normal_latencies_ms: Deque[float] = deque(maxlen=2000)
+        self._held_durations_ms: Deque[float] = deque(maxlen=1000)
         self._rate_samples: Deque[Tuple[float, int, int, int]] = deque(maxlen=5000)  # (ts, pkt=1, in_b, out_b)
         self._explain_service_healthy: bool = True
         self._explain_failures: int = 0
@@ -301,6 +317,8 @@ class IDPSEngine:
 
         if self.enable_db_writer:
             self.db_writer.start()
+        if self.enable_recording:
+            self.recorder.start()
 
         self._analysis_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max(2, self.num_workers), thread_name_prefix="IDPS-DeepAnalysis"
@@ -353,17 +371,20 @@ class IDPSEngine:
         dropped_buf = self.buffer_manager.clear_all()
         closed_sessions = self.session_manager.close_all_sessions()
 
-        # Persist final closed states for active sessions
+        # Persist final closed states for active sessions and drain mandatory recorder
         if self.enable_db_writer:
             for s in self.session_manager.list_sessions():
                 self.db_writer.enqueue("session", s.to_summary_dict())
             self.db_writer.stop(timeout=timeout)
+        if self.enable_recording:
+            self.recorder.stop(timeout=timeout)
 
         self._running = False
         return {
             "shutdown_clean": True,
             "buffered_packets_cleaned": dropped_buf,
             "sessions_closed": closed_sessions,
+            "recording_stats": self.recorder.get_stats() if self.enable_recording else {},
         }
 
     def set_mode(self, mode: OperationMode) -> Dict[str, Any]:
@@ -432,6 +453,50 @@ class IDPSEngine:
             "supports_real_blocking": False,
         }
 
+    def start_windivert_interception(
+        self,
+        filter_expr: str = "tcp.DstPort == 18080 or tcp.SrcPort == 18080 or udp.DstPort == 18081 or udp.SrcPort == 18081",
+        allow_os_interception: bool = False,
+        allow_unrestricted_filter: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Mode 3 — Starts genuine Windows OS-level inline interception via WinDivertGatewayAdapter.
+        Requires explicit authorization (`allow_os_interception=True`), scoped filter, pydivert,
+        and Administrator privileges. Never activates silently!
+        """
+        self.stop_acquisition()
+        if not self._running:
+            self.start()
+        wd = WinDivertGatewayAdapter(
+            filter_expr=filter_expr,
+            allow_os_interception=allow_os_interception,
+            allow_unrestricted_filter=allow_unrestricted_filter,
+        )
+        ok, msg = wd.start_interception(on_packet=self.submit_packet)
+        if ok:
+            self._windivert_adapter = wd
+            self.adapter = wd
+            self.mode = OperationMode.REAL_INLINE_PREVENTION
+        return {
+            "started": ok,
+            "message": msg,
+            "mode": self.mode.value,
+            "capabilities": wd.get_capabilities(),
+            "prerequisites": WinDivertGatewayAdapter.check_prerequisites(),
+        }
+
+    def emergency_stop(self) -> Dict[str, Any]:
+        """Immediately halts all active interception/capture and clears held buffers safely."""
+        self.stop_acquisition()
+        dropped = self.buffer_manager.clear_all()
+        if self.enable_recording:
+            self.recorder.flush(timeout=2.0)
+        return {
+            "emergency_stopped": True,
+            "buffered_packets_cleared": dropped,
+            "os_interception_active": False,
+        }
+
     def stop_acquisition(self) -> None:
         if self._replay_source is not None:
             self._replay_source.stop()
@@ -439,6 +504,9 @@ class IDPSEngine:
         if self._live_source is not None:
             self._live_source.stop()
             self._live_source = None
+        if self._windivert_adapter is not None:
+            self._windivert_adapter.stop()
+            self._windivert_adapter = None
 
     # -------------------------------------------------------------------------
     # Packet Submission & Sharded Concurrent Dispatch
@@ -505,6 +573,20 @@ class IDPSEngine:
           5. Background DB recording & telemetry metrics (non-blocking)
         """
         t_start = time.perf_counter()
+
+        # =====================================================================
+        # STAGE 0: MANDATORY PRE-ENFORCEMENT PACKET RECORDING (SECTION 5)
+        # Every observed packet MUST be recorded BEFORE any early return,
+        # rule rejection, blocked-session drop, or parsing error!
+        # =====================================================================
+        pkt.operating_mode = self.mode.value
+        pkt.real_enforcement_capable = bool(self.adapter.supports_real_blocking)
+        if pkt.malformed and pkt.parsing_status == "PARSED":
+            pkt.parsing_status = "MALFORMED"
+            pkt.parsing_error = pkt.malformed_reason
+        if self.enable_recording:
+            self.recorder.record_initial_observation(pkt)
+
         session, flow, _client = self.session_manager.get_or_create_for_packet(pkt)
         is_outbound = pkt.src_ip == session.client_ip
 
@@ -596,6 +678,8 @@ class IDPSEngine:
 
             if session.state in (SessionState.HELD, SessionState.UNDER_ANALYSIS):
                 # Scenario 1 step 5: Hold subsequent packets of the affected session in FIFO order
+                pkt.held_since = time.perf_counter()
+                pkt.initial_inspection_result = "HELD_EXISTING_SESSION"
                 ok, overflow_reason = self.buffer_manager.enqueue(session.session_id, pkt, trigger_packet=False)
                 if ok:
                     session.buffered_packets += 1
@@ -603,6 +687,12 @@ class IDPSEngine:
                     flow.buffered_packets += 1
                     with self._metrics_lock:
                         self._total_buffered += 1
+                    if self.enable_recording:
+                        self.recorder.record_lifecycle_transition(
+                            pkt, PacketDisposition.HELD,
+                            reason="Subsequent packet buffered while session is HELD/UNDER_ANALYSIS",
+                            actor="SelectiveSessionBufferManager",
+                        )
                     session.record_packet_event(pkt, note="Held in session buffer while session is under analysis")
                     decision = ThreatDecision(
                         action=EnforcementAction.HOLD_SESSION,
@@ -632,6 +722,7 @@ class IDPSEngine:
 
             if decision.action == EnforcementAction.ALLOW:
                 # Normal legitimate traffic -> forward immediately with minimal latency!
+                pkt.initial_inspection_result = "NORMAL"
                 self._forward_packet_for_session(pkt, session, flow, released=False)
                 self._finish_packet_accounting(t_start, pkt, session, flow, decision)
                 return decision
@@ -642,12 +733,14 @@ class IDPSEngine:
                 EnforcementAction.BLOCK_CLIENT,
             ):
                 # Scenario 6: Confirmed known threat / protocol violation -> immediate block
+                pkt.initial_inspection_result = "CONFIRMED_THREAT"
                 self._apply_block_decision(session, flow, pkt, decision, actor=decision.origin_engine)
                 self._finish_packet_accounting(t_start, pkt, session, flow, decision)
                 return decision
 
             if decision.action == EnforcementAction.DROP_PACKET:
                 # Immediate isolated malformed stateless packet drop
+                pkt.initial_inspection_result = "CONFIRMED_THREAT"
                 self._reject_packet_for_session(pkt, session, flow, decision, blocked_session=False)
                 session.monitoring_sensitivity = min(2.5, session.monitoring_sensitivity + 0.5)
                 session.transition_to(SessionState.MONITORED, reason=decision.reason, actor="PacketStreamInspector")
@@ -657,6 +750,8 @@ class IDPSEngine:
 
             if decision.action == EnforcementAction.HOLD_SESSION:
                 # Scenario 1: Suspicious packet -> isolate BEFORE forwarding!
+                pkt.initial_inspection_result = "SUSPICIOUS"
+                pkt.held_since = time.perf_counter()
                 session.transition_to(SessionState.SUSPICIOUS, reason=decision.reason, actor="PacketStreamInspector")
                 session.transition_to(SessionState.HELD, reason=decision.reason, actor="PacketStreamInspector")
                 session.current_enforcement_action = EnforcementAction.HOLD_SESSION
@@ -677,6 +772,12 @@ class IDPSEngine:
                     flow.buffered_packets += 1
                     with self._metrics_lock:
                         self._total_buffered += 1
+                    if self.enable_recording:
+                        self.recorder.record_lifecycle_transition(
+                            pkt, PacketDisposition.HELD,
+                            reason=decision.reason,
+                            actor="PacketStreamInspector",
+                        )
                     session.buffering_events.append(
                         {
                             "timestamp": round(time.time(), 3),
@@ -1167,18 +1268,45 @@ class IDPSEngine:
         flow: Optional[NetworkFlow],
         released: bool = False,
     ) -> None:
-        self.adapter.forward_packet(pkt, released_from_buffer=released)
+        if pkt.held_since is not None:
+            pkt.hold_duration_ms = (time.perf_counter() - pkt.held_since) * 1000.0
+            with self._metrics_lock:
+                self._held_durations_ms.append(pkt.hold_duration_ms)
+        ok = self.adapter.forward_packet(pkt, released_from_buffer=released)
+        pkt.processing_latency_ms = (time.perf_counter() - pkt.received_at) * 1000.0
         with session.lock:
-            session.forwarded_packets += 1
-            if released:
-                session.released_packets += 1
-            if flow is not None:
-                flow.forwarded_packets += 1
+            if ok:
+                session.forwarded_packets += 1
+                if released:
+                    session.released_packets += 1
+                if flow is not None:
+                    flow.forwarded_packets += 1
             session.record_packet_event(pkt, note="Released from buffer" if released else "Forwarded immediately")
         with self._metrics_lock:
-            self._total_forwarded += 1
-            if released:
-                self._total_released += 1
+            if ok:
+                self._total_forwarded += 1
+                if released:
+                    self._total_released += 1
+        if self.enable_recording:
+            if released and ok:
+                self.recorder.record_lifecycle_transition(
+                    pkt, PacketDisposition.RELEASED,
+                    reason="Cleared by deep analysis and released from buffer",
+                    actor=self.adapter.adapter_name,
+                    update_final=False,
+                )
+            final_state = (
+                pkt.disposition
+                if ok
+                else PacketDisposition.FORWARD_FAILED
+            )
+            self.recorder.record_lifecycle_transition(
+                pkt,
+                final_state,
+                reason=pkt.disposition_reason,
+                actor=self.adapter.adapter_name,
+                update_final=True,
+            )
 
     def _reject_packet_for_session(
         self,
@@ -1188,7 +1316,14 @@ class IDPSEngine:
         decision: ThreatDecision,
         blocked_session: bool = False,
     ) -> None:
+        if pkt.held_since is not None:
+            pkt.hold_duration_ms = (time.perf_counter() - pkt.held_since) * 1000.0
+            with self._metrics_lock:
+                self._held_durations_ms.append(pkt.hold_duration_ms)
+        if decision.rule_id:
+            pkt.matched_rule_id = decision.rule_id
         self.adapter.reject_packet(pkt, reason=decision.reason, blocked_session=blocked_session)
+        pkt.processing_latency_ms = (time.perf_counter() - pkt.received_at) * 1000.0
         with session.lock:
             session.dropped_packets += 1
             if flow is not None:
@@ -1196,6 +1331,14 @@ class IDPSEngine:
             session.record_packet_event(pkt, note=decision.reason)
         with self._metrics_lock:
             self._total_dropped += 1
+        if self.enable_recording:
+            self.recorder.record_lifecycle_transition(
+                pkt,
+                pkt.disposition,
+                reason=pkt.disposition_reason or decision.reason,
+                actor=decision.origin_engine,
+                update_final=True,
+            )
 
     def _apply_block_decision(
         self,
@@ -1375,10 +1518,16 @@ class IDPSEngine:
         decision: Optional[ThreatDecision],
     ) -> None:
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        pkt.processing_latency_ms = elapsed_ms
         with self._metrics_lock:
             self._latencies_ms.append(elapsed_ms)
+            if pkt.held_since is None:
+                self._normal_latencies_ms.append(elapsed_ms)
 
-        self._enqueue_db("packet", pkt.to_metadata_dict())
+        # Packet observations are owned by `self.recorder` (pre-enforcement mandatory recording)
+        # when enabled, preventing duplicate observation rows!
+        if not self.enable_recording:
+            self._enqueue_db("packet", pkt.to_metadata_dict())
         self._enqueue_db("flow", flow.to_dict())
         self._enqueue_db("session", session.to_summary_dict())
         if decision is not None and decision.action != EnforcementAction.ALLOW:
@@ -1453,6 +1602,8 @@ class IDPSEngine:
             recent_in_b = sum(s[2] for s in self._rate_samples)
             recent_out_b = sum(s[3] for s in self._rate_samples)
             lats = list(self._latencies_ms)
+            normal_lats = list(self._normal_latencies_ms)
+            held_durs = list(self._held_durations_ms)
             total_obs = self._total_observed
             total_fwd = self._total_forwarded
             total_rel = self._total_released
@@ -1498,28 +1649,48 @@ class IDPSEngine:
             + state_counts.get("BLOCKED", 0)
         )
 
+        rec_stats = self.recorder.get_stats()
+        acq_status = (
+            "WINDIVERT_INLINE_ACTIVE" if (self._windivert_adapter and self._windivert_adapter.running)
+            else "PASSIVE_SNIFF_ACTIVE" if (self._live_source and self._live_source.running)
+            else "PCAP_REPLAY_ACTIVE" if (self._replay_source and self._replay_source.running)
+            else "IDLE"
+        )
+        normal_avg_lat = (sum(normal_lats) / len(normal_lats)) if normal_lats else 0.0
+        held_avg_dur = (sum(held_durs) / len(held_durs)) if held_durs else 0.0
+
         return {
             "running": self._running,
             "uptime_sec": round(now - self._started_at, 1),
             "mode": self.mode.value,
+            "acquisition_status": acq_status,
             "enforcement_capabilities": self.adapter.get_capabilities(),
+            "windivert_prerequisites": WinDivertGatewayAdapter.check_prerequisites(),
             "replay_active": bool(self._replay_source and self._replay_source.running),
             "live_capture_active": bool(self._live_source and self._live_source.running),
-            "live_capture_error": self._live_source.last_error if self._live_source else None,
+            "windivert_active": bool(self._windivert_adapter and self._windivert_adapter.running),
+            "live_capture_error": (
+                self._windivert_adapter.last_error if self._windivert_adapter else (
+                    self._live_source.last_error if self._live_source else None
+                )
+            ),
             # Measured Traffic Rates
             "packets_per_sec": round(recent_pkts / sample_span, 2),
             "incoming_bps": round((recent_in_b * 8.0) / sample_span, 1),
             "outgoing_bps": round((recent_out_b * 8.0) / sample_span, 1),
             "throughput_bps": round(((recent_in_b + recent_out_b) * 8.0) / sample_span, 1),
-            # Strict Observed vs Forwarded vs Dropped Accounting
+            # Strict Observed vs Recorded vs Forwarded vs Dropped vs Held Accounting
             "total_observed_packets": total_obs,
+            "total_recorded_packets": rec_stats["observations_persisted"],
             "total_forwarded_packets": total_fwd,
             "total_released_packets": total_rel,
             "total_dropped_packets": total_drp,
             "total_buffered_packets": total_buf,
+            "currently_held_packets": buf_stats["buffered_packets"],
             "total_in_bytes": in_b_tot,
             "total_out_bytes": out_b_tot,
             "capture_losses": cap_loss,
+            "recording_failures": rec_stats["recording_failures"],
             "enforcement_failures": getattr(self.adapter, "enforcement_failures", 0),
             # Session State & Behavioral Class Counts
             "session_states": state_counts,
@@ -1531,8 +1702,10 @@ class IDPSEngine:
             "total_sessions": sum(state_counts.values()),
             "class_counts": class_counts,
             "active_threat_count": active_threats,
-            # Measured Latencies & Queues
+            # Measured Latencies & Queues (Normal vs Held separated!)
             "avg_packet_latency_ms": round(avg_lat, 4),
+            "normal_avg_latency_ms": round(normal_avg_lat, 4),
+            "held_avg_duration_ms": round(held_avg_dur, 3),
             "p50_packet_latency_ms": round(p50_lat, 4),
             "p95_packet_latency_ms": round(p95_lat, 4),
             "rule_eval_latency_ms": self.rule_engine.get_avg_latency_ms(),
@@ -1542,6 +1715,7 @@ class IDPSEngine:
             "analysis_queue_size": analysis_q,
             "buffer_stats": buf_stats,
             "db_stats": db_stats,
+            "recording_stats": rec_stats,
             # Host Resource Utilization
             "cpu_utilization_pct": round(cpu_pct, 1),
             "memory_utilization_pct": round(mem_pct, 1),
@@ -1552,6 +1726,7 @@ class IDPSEngine:
                 "packet_inspector": "OPERATIONAL",
                 "behavioral_ml": "OPERATIONAL" if self.behavioral_engine.is_healthy() else "DEGRADED",
                 "buffer_manager": "OPERATIONAL" if buf_stats["memory_utilization_pct"] < 90.0 else "HIGH_MEMORY",
+                "packet_recorder": "CRITICAL_FAILURE" if rec_stats["critical_recording_condition"] else "OPERATIONAL",
                 "explainability_xai": "OPERATIONAL" if exp_ok else f"DEGRADED ({exp_fail} errors, forwarding unaffected)",
                 "db_writer": "OPERATIONAL" if db_stats["write_errors"] == 0 else "DEGRADED",
             },
