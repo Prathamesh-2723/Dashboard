@@ -349,3 +349,90 @@ html, body, [data-testid="stAppViewContainer"] {
   border-bottom: 2px solid var(--color-agent) !important;
   background-color: rgba(139, 92, 246, 0.08) !important;
 }
+
+/* ==============================================================================
+   Real-Time Stateful DPI & IDPS Operational UI Extensions
+   ============================================================================== */
+:root {
+  color-scheme: dark;
+  --state-active: #2ECC71;
+  --state-suspicious: #FACC15;
+  --state-held: #FB923C;
+  --state-analysis: #38BDF8;
+  --state-monitored: #60A5FA;
+  --state-blocked: #F43F5E;
+  --state-closed: #64748B;
+}
+
+/* High-contrast accessible focus ring for keyboard navigation */
+:where(a:any-link, button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--color-cyan);
+  outline-offset: 2px;
+}
+
+/* Prevent horizontal jitter when live numeric telemetry updates */
+.idps-tabular {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono);
+}
+
+/* Responsive live metrics grid using modern CSS Grid intrinsic sizing */
+.idps-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 0.75rem;
+  margin-block-end: 1rem;
+}
+
+.idps-metric-tile {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding-block: 0.85rem;
+  padding-inline: 1rem;
+  min-inline-size: 0;
+}
+
+.idps-metric-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-block-end: 0.25rem;
+}
+
+.idps-metric-value {
+  font-size: 1.45rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.idps-metric-sub {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  margin-block-start: 0.25rem;
+}
+
+.idps-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding-block: 0.15rem;
+  padding-inline: 0.55rem;
+  border-radius: 9999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  border: 1px solid currentColor;
+}
+
+.idps-scroll-pane {
+  max-block-size: 360px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}

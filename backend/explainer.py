@@ -400,3 +400,107 @@ def compute_counterfactual_explanation(
         )
 
     return pd.DataFrame(cf_rows)
+
+
+def build_decision_explanation(session_detail: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Produces a structured, truthful security decision explanation for a real-time IDPS session.
+
+    Strict honesty guarantee:
+      - SHAP feature attributions are included ONLY when an ML behavioral prediction was
+        produced; rule-based, signature-based, or manual analyst decisions NEVER fabricate
+        SHAP values and clearly state `shap_applicable = False`.
+    """
+    decision_source = str(session_detail.get("decision_source", "NONE"))
+    state = str(session_detail.get("state", "ACTIVE"))
+    pred_cls = str(session_detail.get("predicted_class", "UNCERTAIN"))
+    conf = float(session_detail.get("classification_confidence", 0.0))
+    auth_status = str(session_detail.get("authorization_status", "UNKNOWN"))
+    blocking_reason = str(session_detail.get("blocking_reason", ""))
+    matched_rules = session_detail.get("matched_rules", [])
+    indicators = session_detail.get("threat_indicators", [])
+    buffering_events = session_detail.get("buffering_events", [])
+    shap_data = session_detail.get("shap_explanation")
+    mitre_mappings = session_detail.get("mitre_mappings", [])
+
+    # Determine whether SHAP genuinely applies
+    is_ml_backed = bool(shap_data and isinstance(shap_data, dict) and shap_data.get("features"))
+    top_shap_factors: List[Dict[str, Any]] = []
+    if is_ml_backed:
+        raw_vals = shap_data.get("raw_values", {})
+        sorted_f = sorted(shap_data["features"].items(), key=lambda kv: abs(kv[1]), reverse=True)[:5]
+        for feat, phi in sorted_f:
+            top_shap_factors.append(
+                {
+                    "feature": feat,
+                    "observed_value": raw_vals.get(feat, 0.0),
+                    "shap_value": phi,
+                    "description": FEATURE_DESCRIPTIONS.get(feat, "Behavioral flow feature"),
+                }
+            )
+
+    # Synthesize human-readable reasoning across all lifecycle actions
+    why_suspicious = (
+        indicators[-1]["reason"]
+        if indicators
+        else ("Behavioral anomaly flagged by ML classifier." if pred_cls in ("BOT", "AI-AGENT") else "No suspicious indicators observed.")
+    )
+    hold_events = [e for e in buffering_events if e.get("event") == "SESSION_HELD"]
+    drop_events = [e for e in buffering_events if e.get("event") == "ISOLATED_PACKET_DROPPED"]
+
+    why_held = hold_events[-1]["reason"] if hold_events else "Session was not placed in HELD isolation."
+    why_packet_dropped = (
+        drop_events[-1]["reason"]
+        if drop_events
+        else (
+            f"{session_detail.get('dropped_packets', 0)} packet(s) rejected due to session/flow block."
+            if session_detail.get("dropped_packets", 0) > 0
+            else "No packets were dropped."
+        )
+    )
+    why_blocked = blocking_reason if state == "BLOCKED" else "Session is not currently blocked."
+
+    uncertainty_notes: List[str] = []
+    if pred_cls == "UNCERTAIN":
+        uncertainty_notes.append(
+            f"Behavioral classification remains UNCERTAIN (confidence {conf*100:.1f}%); insufficient evidence or near decision boundary."
+        )
+    if any(p.get("is_encrypted") for p in session_detail.get("packet_timeline", [])):
+        uncertainty_notes.append(
+            "Encrypted TLS/QUIC payloads were NOT decrypted; payload inspection is restricted to cleartext headers and passive metadata."
+        )
+    if not uncertainty_notes:
+        uncertainty_notes.append("High-confidence deterministic or behavioral telemetry available.")
+
+    evidence_list: List[str] = []
+    for r in matched_rules[-5:]:
+        evidence_list.append(f"[Rule {r.get('rule_id')}] {r.get('reason')}")
+    for ind in indicators[-5:]:
+        for ev in ind.get("evidence", []):
+            if ev not in evidence_list:
+                evidence_list.append(ev)
+
+    return {
+        "session_id": session_detail.get("session_id"),
+        "state": state,
+        "decision_source": decision_source,
+        "predicted_class": pred_cls,
+        "classification_confidence": round(conf, 4),
+        "authorization_status": auth_status,
+        "threat_severity": session_detail.get("threat_severity", "NONE"),
+        "why_suspicious": why_suspicious,
+        "why_held": why_held,
+        "why_packet_dropped": why_packet_dropped,
+        "why_blocked": why_blocked,
+        "matched_rules": matched_rules,
+        "evidence": evidence_list,
+        "shap_applicable": is_ml_backed,
+        "shap_note": (
+            "SHAP attributions computed directly from the GBDT behavioral classifier."
+            if is_ml_backed
+            else f"SHAP is NOT applicable to deterministic {decision_source} decisions (no SHAP values fabricated)."
+        ),
+        "top_shap_factors": top_shap_factors,
+        "mitre_mappings": mitre_mappings,
+        "uncertainty_notes": uncertainty_notes,
+    }

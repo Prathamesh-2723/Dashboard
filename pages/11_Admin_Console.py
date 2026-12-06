@@ -125,12 +125,14 @@ def render_page():
 
     st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
 
-    # 5 Administration Tabs
+    # 7 Administration Tabs (preserving all 5 existing tabs + adding IDPS Policy & Health)
     tabs = st.tabs([
         "⚙️ Dynamic Threshold Tuning",
+        "🛡️ Security Policy & Blocking Rules",
+        "📊 System Health & Buffer Safeguards",
         "📋 Live SOC Audit Trail",
         "👥 User Governance & Approvals",
-        "🛡️ RBAC Permissions Matrix",
+        "🔐 RBAC Permissions Matrix",
         "🚀 Model Retraining & Lifecycle"
     ])
 
@@ -226,9 +228,255 @@ def render_page():
             render_demo_tag()
 
     # =========================================================================
-    # TAB 2: LIVE SOC SECURITY AUDIT TRAIL
+    # TAB 2: SECURITY POLICY & BLOCKING RULES (LIVE HOT-RELOAD)
     # =========================================================================
     with tabs[1]:
+        from backend.idps import (
+            AutomationPolicy,
+            AutomationPolicyAction,
+            EnforcementAction,
+            EnforcementScope,
+            SecurityRule,
+            get_idps_engine,
+        )
+        eng = get_idps_engine(auto_start=True)
+        admin_name = st.session_state.get("user_name", "Admin Sarah")
+
+        st.markdown("""
+        <div style="font-size: 0.95rem; font-weight: 700; color: #F8FAFC; margin-bottom: 0.2rem;">
+            Manual Blocking Rules, Allowlists & Behavioral Automation Policies
+        </div>
+        <div style="color: #94A3B8; font-size: 0.8rem; margin-bottom: 1rem;">
+            All rule and policy modifications take effect immediately in the live IDPS engine without restarting packet processing, and are logged in the audit trail.
+        </div>
+        """, unsafe_allow_html=True)
+
+        # 1. Existing Rules Table & Quick Toggle / Delete
+        rules = eng.rule_engine.list_rules()
+        if rules:
+            r_rows = [
+                {
+                    "Rule ID": r.rule_id,
+                    "Name": r.name,
+                    "Priority": r.priority,
+                    "Conditions": str(r.conditions),
+                    "Action": r.action.value,
+                    "Scope": r.scope.value,
+                    "Status": "ENABLED" if r.is_active() else ("EXPIRED" if r.enabled else "DISABLED"),
+                    "Matches": r.match_count,
+                    "Last Triggered": time.strftime("%H:%M:%S", time.localtime(r.last_triggered_at)) if r.last_triggered_at else "Never",
+                    "Created By": r.created_by,
+                }
+                for r in rules
+            ]
+            st.dataframe(pd.DataFrame(r_rows), use_container_width=True, hide_index=True)
+
+            col_rm1, col_rm2, col_rm3 = st.columns([2.5, 1.2, 1.2])
+            with col_rm1:
+                sel_rid = st.selectbox("Select Rule to Toggle / Delete:", [r.rule_id for r in rules], key="adm_sel_rid")
+            sel_rule = eng.rule_engine.get_rule(sel_rid)
+            with col_rm2:
+                st.markdown("<div style='height:1.65rem;'></div>", unsafe_allow_html=True)
+                toggle_lbl = "⏸️ Disable Rule" if (sel_rule and sel_rule.enabled) else "▶️ Enable Rule"
+                if st.button(toggle_lbl, use_container_width=True, key="adm_toggle_rule"):
+                    if sel_rule:
+                        sel_rule.enabled = not sel_rule.enabled
+                        eng.upsert_rule(sel_rule, persist=True, actor=admin_name)
+                        st.success(f"Rule {sel_rid} enabled={sel_rule.enabled}")
+                        st.rerun()
+            with col_rm3:
+                st.markdown("<div style='height:1.65rem;'></div>", unsafe_allow_html=True)
+                if st.button("🗑️ Delete Rule", use_container_width=True, key="adm_del_rule"):
+                    eng.delete_rule(sel_rid, persist=True, actor=admin_name)
+                    st.warning(f"Deleted rule {sel_rid}")
+                    st.rerun()
+
+        # 2. Create / Update Rule Form
+        with st.expander("➕ Create or Edit Blocking / Allowlist Rule", expanded=False):
+            with st.form("form_idps_rule"):
+                rc1, rc2, rc3 = st.columns(3)
+                with rc1:
+                    r_id_in = st.text_input("Rule ID (leave blank to auto-generate)", placeholder="RULE-101")
+                    r_name_in = st.text_input("Rule Name *", placeholder="Block Suspicious Destination")
+                    r_prio_in = st.number_input("Priority (lower = higher precedence)", min_value=1, max_value=10000, value=50)
+                with rc2:
+                    r_action_in = st.selectbox("Enforcement Action", ["BLOCK_SESSION", "BLOCK_FLOW", "BLOCK_CLIENT", "DROP_PACKET", "ALLOW", "MONITOR", "RATE_LIMIT"])
+                    r_scope_in = st.selectbox("Enforcement Scope", ["SESSION", "FLOW", "CLIENT", "PACKET"])
+                    r_ttl_min = st.number_input("Expiration (minutes, 0 = never)", min_value=0, max_value=10080, value=0)
+                with rc3:
+                    r_src_ip = st.text_input("Match Source IP/CIDR", placeholder="e.g. 203.0.113.50 or 203.0.113.0/24")
+                    r_dst_ip = st.text_input("Match Destination IP/CIDR", placeholder="e.g. 198.51.100.250")
+                    r_port_in = st.text_input("Match Destination Port", placeholder="e.g. 23 or 4444")
+                rc4, rc5, rc6 = st.columns(3)
+                with rc4:
+                    r_proto_in = st.selectbox("Protocol", ["ANY", "TCP", "UDP", "ICMP"])
+                with rc5:
+                    r_sni_in = st.text_input("Match TLS SNI substring", placeholder="e.g. evil.invalid")
+                with rc6:
+                    r_payload_in = st.text_input("Match Cleartext Payload substring", placeholder="e.g. EXPLOIT-TOKEN")
+                r_desc_in = st.text_input("Description / Rationale", placeholder="Policy justification")
+
+                if st.form_submit_button("💾 Save & Activate Rule Immediately", type="primary", use_container_width=True):
+                    if not r_name_in.strip():
+                        st.error("Rule name is required.")
+                    else:
+                        import uuid as _uuid
+                        conds = {}
+                        if r_src_ip.strip():
+                            conds["src_ip"] = r_src_ip.strip()
+                        if r_dst_ip.strip():
+                            conds["dst_ip"] = r_dst_ip.strip()
+                        if r_port_in.strip().isdigit():
+                            conds["dst_port"] = int(r_port_in.strip())
+                        if r_proto_in != "ANY":
+                            conds["protocol"] = r_proto_in
+                        if r_sni_in.strip():
+                            conds["sni"] = r_sni_in.strip()
+                        if r_payload_in.strip():
+                            conds["payload_contains"] = r_payload_in.strip()
+                        if not conds:
+                            st.error("Provide at least one match condition (IP, port, protocol, SNI, or payload).")
+                        else:
+                            rid_final = r_id_in.strip() or f"RULE-{_uuid.uuid4().hex[:6].upper()}"
+                            exp_ts = (time.time() + r_ttl_min * 60.0) if r_ttl_min > 0 else None
+                            new_rule = SecurityRule(
+                                rule_id=rid_final,
+                                name=r_name_in.strip(),
+                                description=r_desc_in.strip(),
+                                conditions=conds,
+                                action=EnforcementAction(r_action_in),
+                                scope=EnforcementScope(r_scope_in),
+                                priority=int(r_prio_in),
+                                enabled=True,
+                                expires_at=exp_ts,
+                                created_by=admin_name,
+                            )
+                            eng.upsert_rule(new_rule, persist=True, actor=admin_name)
+                            st.success(f"Rule {rid_final} activated immediately (no restart required)!")
+                            st.rerun()
+
+        st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+
+        # 3. Behavioral Automation Policies (Human / Bot / AI-Agent / Uncertain + Allowlists)
+        pol = eng.automation_policy
+        st.markdown("**Behavioral Automation Enforcement Policy (Separates Classification from Threat & Authorization):**")
+        with st.form("form_automation_policy"):
+            ap1, ap2, ap3 = st.columns(3)
+            act_opts = ["ALLOW", "MONITOR", "ESCALATE_FOR_REVIEW", "RATE_LIMIT", "BLOCK_SESSION"]
+            with ap1:
+                p_hum = st.selectbox("HUMAN Policy", act_opts, index=act_opts.index(pol.human_action.value))
+                p_ubot = st.selectbox("Unauthorized BOT Policy", act_opts, index=act_opts.index(pol.unauthorized_bot_action.value))
+            with ap2:
+                p_abot = st.selectbox("Authorized BOT Policy", act_opts, index=act_opts.index(pol.authorized_bot_action.value))
+                p_uagt = st.selectbox("Unauthorized AI-AGENT Policy", act_opts, index=act_opts.index(pol.unauthorized_agent_action.value))
+            with ap3:
+                p_aagt = st.selectbox("Authorized AI-AGENT Policy", act_opts, index=act_opts.index(pol.authorized_agent_action.value))
+                p_unc = st.selectbox("UNCERTAIN Traffic Policy", ["MONITOR", "ESCALATE_FOR_REVIEW", "ALLOW"], index=["MONITOR", "ESCALATE_FOR_REVIEW", "ALLOW"].index(pol.uncertain_action.value if pol.uncertain_action.value in ["MONITOR", "ESCALATE_FOR_REVIEW", "ALLOW"] else "ESCALATE_FOR_REVIEW"))
+
+            al1, al2, al3 = st.columns(3)
+            with al1:
+                bot_allow = st.text_input("Authorized Bot IPs (comma-separated)", value=", ".join(sorted(pol.authorized_bot_ips)))
+            with al2:
+                agt_allow = st.text_input("Authorized AI-Agent IPs (comma-separated)", value=", ".join(sorted(pol.authorized_agent_ips)))
+            with al3:
+                sni_allow = st.text_input("Authorized SNIs (comma-separated)", value=", ".join(sorted(pol.authorized_snis)))
+
+            min_conf_enf = st.slider("Minimum Behavioral Confidence for Blocking Enforcement", 0.55, 0.98, float(pol.min_confidence_for_enforcement), 0.01)
+
+            if st.form_submit_button("💾 Apply Behavioral Automation Policy", type="primary", use_container_width=True):
+                new_pol = AutomationPolicy(
+                    human_action=AutomationPolicyAction(p_hum),
+                    unauthorized_bot_action=AutomationPolicyAction(p_ubot),
+                    authorized_bot_action=AutomationPolicyAction(p_abot),
+                    unauthorized_agent_action=AutomationPolicyAction(p_uagt),
+                    authorized_agent_action=AutomationPolicyAction(p_aagt),
+                    uncertain_action=AutomationPolicyAction(p_unc),
+                    min_confidence_for_enforcement=float(min_conf_enf),
+                    uncertainty_threshold=get_uncertainty_threshold(),
+                    authorized_bot_ips={s.strip() for s in bot_allow.split(",") if s.strip()},
+                    authorized_agent_ips={s.strip() for s in agt_allow.split(",") if s.strip()},
+                    authorized_snis={s.strip() for s in sni_allow.split(",") if s.strip()},
+                    authorized_ja3s=set(pol.authorized_ja3s),
+                    block_duration_sec=pol.block_duration_sec,
+                )
+                eng.update_automation_policy(new_pol, persist=True, actor=admin_name)
+                st.success("Automation policy updated and persisted!")
+                st.rerun()
+
+    # =========================================================================
+    # TAB 3: SYSTEM HEALTH, PERFORMANCE & BUFFER SAFEGUARDS
+    # =========================================================================
+    with tabs[2]:
+        from backend.idps import BufferConfig, FailurePolicy, get_idps_engine
+        eng = get_idps_engine(auto_start=True)
+        hm = eng.get_health_and_metrics()
+        buf_s = hm["buffer_stats"]
+        db_s = hm["db_stats"]
+        cfg = eng.buffer_config
+        admin_name = st.session_state.get("user_name", "Admin Sarah")
+
+        st.markdown("""
+        <div style="font-size: 0.95rem; font-weight: 700; color: #F8FAFC; margin-bottom: 0.2rem;">
+            Real-Time Operational Telemetry, Latency Measurements & Buffer Safeguards
+        </div>
+        <div style="color: #94A3B8; font-size: 0.8rem; margin-bottom: 1rem;">
+            All performance metrics below are live measured values from the running IDPS engine and psutil host counters.
+        </div>
+        """, unsafe_allow_html=True)
+
+        hk1, hk2, hk3, hk4 = st.columns(4)
+        with hk1:
+            render_kpi_card("Packet Latency (Avg / p95)", f"{hm['avg_packet_latency_ms']:.3f} ms", f"p95: {hm['p95_packet_latency_ms']:.3f} ms | Rule: {hm['rule_eval_latency_ms']:.3f} ms", "Measured end-to-end critical path latency")
+        with hk2:
+            render_kpi_card("ML & DB Latency", f"{hm['ml_inference_latency_ms']:.2f} ms", f"DB Batch: {hm['db_write_latency_ms']:.2f} ms (Q={db_s['queue_size']})", "Off-critical-path background timings")
+        with hk3:
+            render_kpi_card("Buffer Utilization", f"{buf_s['memory_utilization_pct']:.1f}%", f"{buf_s['buffered_bytes']:,} / {buf_s['max_total_buffer_bytes']:,} B ({buf_s['held_sessions']} held)", "Bounded selective session buffer memory")
+        with hk4:
+            render_kpi_card("Host CPU / Memory", f"{hm['cpu_utilization_pct']:.1f}% CPU", f"System RAM: {hm['memory_utilization_pct']:.1f}% | Process: {hm['process_rss_mb']:.1f} MB", "Live measured via psutil")
+
+        st.markdown("**Detection Engine Health Status:**")
+        st.dataframe(
+            pd.DataFrame([{"Subsystem": k, "Health Status": v} for k, v in hm["engine_health"].items()]),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        with st.form("form_buffer_safeguards"):
+            st.markdown("**Session Holding Limits, Analysis Timeouts & Failure-Handling Policy:**")
+            bc1, bc2, bc3 = st.columns(3)
+            with bc1:
+                b_max_pkts = st.number_input("Max Buffered Packets / Session", 8, 10000, int(cfg.max_packets_per_session))
+                b_max_held = st.number_input("Max Simultaneously Held Sessions", 1, 2048, int(cfg.max_simultaneously_held_sessions))
+            with bc2:
+                b_max_hold_s = st.number_input("Max Hold Duration (sec)", 0.2, 60.0, float(cfg.max_hold_duration_sec), step=0.5)
+                b_max_an_s = st.number_input("Max Analysis Timeout (sec)", 0.1, 30.0, float(cfg.max_analysis_duration_sec), step=0.5)
+            with bc3:
+                f_opts = ["FAIL_CLOSED", "FAIL_OPEN"]
+                b_to_pol = st.selectbox("Analysis Timeout Policy", f_opts, index=f_opts.index(cfg.timeout_failure_policy.value), help="Never overrides an already confirmed BLOCKED decision.")
+                b_ov_pol = st.selectbox("Buffer Overflow Policy", f_opts, index=f_opts.index(cfg.overflow_failure_policy.value))
+            if st.form_submit_button("💾 Update Buffer & Timeout Safeguards", type="primary", use_container_width=True):
+                new_cfg = BufferConfig(
+                    max_packets_per_session=int(b_max_pkts),
+                    max_bytes_per_session=cfg.max_bytes_per_session,
+                    max_total_buffer_bytes=cfg.max_total_buffer_bytes,
+                    max_simultaneously_held_sessions=int(b_max_held),
+                    max_hold_duration_sec=float(b_max_hold_s),
+                    max_analysis_duration_sec=float(b_max_an_s),
+                    session_inactivity_timeout_sec=cfg.session_inactivity_timeout_sec,
+                    monitored_duration_sec=cfg.monitored_duration_sec,
+                    default_block_duration_sec=cfg.default_block_duration_sec,
+                    timeout_failure_policy=FailurePolicy(b_to_pol),
+                    overflow_failure_policy=FailurePolicy(b_ov_pol),
+                    engine_unavailable_policy=cfg.engine_unavailable_policy,
+                )
+                eng.update_buffer_config(new_cfg, persist=True, actor=admin_name)
+                st.success("Buffer & failure-handling safeguards updated!")
+                st.rerun()
+
+    # =========================================================================
+    # TAB 4: LIVE SOC SECURITY AUDIT TRAIL
+    # =========================================================================
+    with tabs[3]:
         st.markdown("""
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.6rem;">
             <div>
@@ -280,9 +528,9 @@ def render_page():
 
     # =========================================================================
     # =========================================================================
-    # TAB 3: USER GOVERNANCE & APPROVALS (RBAC & IDENTITY LIFECYCLE)
+    # TAB 5: USER GOVERNANCE & APPROVALS (RBAC & IDENTITY LIFECYCLE)
     # =========================================================================
-    with tabs[2]:
+    with tabs[4]:
         st.markdown("""
         <div style="font-size: 0.95rem; font-weight: 700; color: #F8FAFC; margin-bottom: 0.2rem;">
             Investigator Access Governance & Registration Approvals
@@ -442,9 +690,9 @@ def render_page():
         render_demo_tag()
 
     # =========================================================================
-    # TAB 4: RBAC PERMISSIONS MATRIX & PRIVACY POLICIES
+    # TAB 6: RBAC PERMISSIONS MATRIX & PRIVACY POLICIES
     # =========================================================================
-    with tabs[3]:
+    with tabs[5]:
         st.markdown("""
         <div style="font-size: 0.95rem; font-weight: 700; color: #F8FAFC; margin-bottom: 0.2rem;">
             Role-Based Access Control (RBAC) Governance Matrix
@@ -499,9 +747,9 @@ def render_page():
 
     # =========================================================================
     # =========================================================================
-    # TAB 5: MODEL RETRAINING & LIFECYCLE
+    # TAB 7: MODEL RETRAINING & LIFECYCLE
     # =========================================================================
-    with tabs[4]:
+    with tabs[6]:
         st.markdown("""
         <div style="font-size: 0.95rem; font-weight: 700; color: #F8FAFC; margin-bottom: 0.2rem;">
             ML Model Lifecycle, Drift Monitoring & Automated Retraining

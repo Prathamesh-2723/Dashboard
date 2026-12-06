@@ -595,3 +595,106 @@ def plot_3d_threat_topology_graph(
     )
     return fig
 
+
+def plot_3d_live_topology_graph(
+    topology_data: Dict[str, Any],
+    show_edges: bool = True,
+    title: str = "Real-Time Logical Flow & Enforcement Topology",
+    height: int = 680,
+) -> go.Figure:
+    """
+    Renders an interactive 3D WebGL graph of LIVE observed IDPS sessions,
+    visually distinguishing ALLOWED/ACTIVE, HELD/SUSPICIOUS, MONITORED, and BLOCKED flows.
+    """
+    fig = go.Figure()
+    edges = topology_data.get("edges", [])
+    nodes = topology_data.get("nodes", [])
+
+    if show_edges and edges:
+        edge_groups = [
+            ("BLOCKED", "#F43F5E", 4.0, 0.95, "Blocked Flows"),
+            ("HELD", "#FB923C", 3.5, 0.90, "Held / Under Analysis Flows"),
+            ("UNDER_ANALYSIS", "#FB923C", 3.5, 0.90, "Under Analysis Flows"),
+            ("SUSPICIOUS", "#FACC15", 3.0, 0.85, "Suspicious Flows"),
+            ("MONITORED", "#38BDF8", 2.5, 0.75, "Monitored Flows"),
+            ("ACTIVE", "#2ECC71", 2.0, 0.65, "Allowed / Active Flows"),
+        ]
+        for st_key, color, width, opacity, label in edge_groups:
+            sub = [e for e in edges if e.get("state") == st_key]
+            if not sub:
+                continue
+            xl, yl, zl = [], [], []
+            for e in sub:
+                xl.extend([e["x0"], e["x1"], None])
+                yl.extend([e["y0"], e["y1"], None])
+                zl.extend([e["z0"], e["z1"], None])
+            fig.add_trace(
+                go.Scatter3d(
+                    x=xl,
+                    y=yl,
+                    z=zl,
+                    mode="lines",
+                    name=f"{label} ({len(sub)})",
+                    line=dict(color=color, width=width),
+                    opacity=opacity,
+                    hoverinfo="none",
+                )
+            )
+
+    for n_type, symbol, mode_str, label in [
+        ("GATEWAY", "diamond", "markers+text", "IDPS Inspection Sensor"),
+        ("CLIENT", "circle", "markers+text", "Observed Clients"),
+        ("DESTINATION", "square", "markers+text", "Observed Destinations"),
+    ]:
+        sub_nodes = [n for n in nodes if n.get("type") == n_type]
+        if not sub_nodes:
+            continue
+        fig.add_trace(
+            go.Scatter3d(
+                x=[n["x"] for n in sub_nodes],
+                y=[n["y"] for n in sub_nodes],
+                z=[n["z"] for n in sub_nodes],
+                mode=mode_str,
+                name=f"{label} ({len(sub_nodes)})",
+                text=[n["name"] for n in sub_nodes],
+                textposition="top center",
+                textfont=dict(color="#E2E8F0", size=10, family="Inter, sans-serif"),
+                marker=dict(
+                    symbol=symbol,
+                    size=[n.get("size", 12) for n in sub_nodes],
+                    color=[n.get("color", "#38BDF8") for n in sub_nodes],
+                    line=dict(color="#F8FAFC", width=1.2),
+                    opacity=0.95,
+                ),
+                hovertext=[
+                    f"<b>{n['name']}</b><br>State: <b>{n.get('state', 'ACTIVE')}</b><br>"
+                    f"Class: {n.get('class', 'N/A')}<br>{n.get('details', '')}"
+                    for n in sub_nodes
+                ],
+                hoverinfo="text",
+            )
+        )
+
+    fig.update_layout(
+        height=height,
+        title=dict(text=f"<b>{title}</b>", font=dict(size=15, color="#F8FAFC"), x=0.02, y=0.97),
+        paper_bgcolor="rgba(11, 18, 32, 0.95)",
+        scene=dict(
+            bgcolor="rgba(11, 18, 32, 0.95)",
+            xaxis=dict(title="", showgrid=True, gridcolor="#1E293B", showbackground=True, backgroundcolor="rgba(18,26,43,0.4)", showticklabels=False),
+            yaxis=dict(title="", showgrid=True, gridcolor="#1E293B", showbackground=True, backgroundcolor="rgba(18,26,43,0.4)", showticklabels=False),
+            zaxis=dict(title="", showgrid=True, gridcolor="#1E293B", showbackground=True, backgroundcolor="rgba(18,26,43,0.4)", showticklabels=False),
+            camera=dict(eye=dict(x=1.6, y=1.6, z=1.15)),
+        ),
+        margin=dict(l=0, r=0, t=35, b=0),
+        legend=dict(
+            font=dict(color="#E2E8F0", size=11),
+            bgcolor="rgba(18, 26, 43, 0.78)",
+            bordercolor="#1E293B",
+            borderwidth=1,
+            x=0.01,
+            y=0.04,
+        ),
+    )
+    return fig
+

@@ -50,13 +50,30 @@ from backend.ml_engine import (
 from backend.pcap_parser import ensure_reference_pcaps
 from backend.rag_engine import get_rag_engine, query_offline_rag
 from backend.schemas import (
+    AutomationPolicyRequest,
+    BufferConfigRequest,
     EvasionSimulationRequest,
     HealthResponse,
     LoginRequest,
+    ManualEnforcementRequest,
     RAGQueryRequest,
     ReferencePCAPAnalyzeRequest,
     RegisterRequest,
+    ReplayStartRequest,
+    SecurityRuleRequest,
     SettingsUpdateRequest,
+)
+from backend.explainer import build_decision_explanation
+from backend.idps import (
+    AutomationPolicy,
+    AutomationPolicyAction,
+    BufferConfig,
+    EnforcementAction,
+    EnforcementScope,
+    FailurePolicy,
+    SecurityRule,
+    get_idps_engine,
+    get_platform_probe,
 )
 from backend.security import (
     create_access_token,
@@ -527,3 +544,254 @@ async def api_unlock_user(user_id: int, admin_user: Dict[str, Any] = Depends(req
         raise HTTPException(status_code=404, detail="User not found.")
     append_audit_log("Account Unlocked", f"user_id={user_id}", "Cleared brute-force lockout", "Success", admin_user["name"], "Admin")
     return {"success": True, "user_id": user_id, "unlocked": True}
+
+
+# =============================================================================
+# 9. REAL-TIME STATEFUL DPI & IDPS ENDPOINTS (RBAC + PII IP MASKING)
+# =============================================================================
+@app.get("/api/v1/idps/health", tags=["Real-Time IDPS"])
+async def api_idps_health(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    return {
+        "metrics": eng.get_health_and_metrics(),
+        "platform": get_platform_probe(),
+    }
+
+
+@app.get("/api/v1/idps/sessions", tags=["Real-Time IDPS"])
+async def api_idps_sessions(
+    state: Optional[str] = Query(default=None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    role = current_user["role"]
+    sessions = []
+    for s in eng.session_manager.list_sessions():
+        d = s.to_summary_dict()
+        if state and d["state"] != state.upper():
+            continue
+        d["client_ip"] = mask_ip_for_role(d["client_ip"], role)
+        sessions.append(d)
+    return {"total": len(sessions), "sessions": sessions}
+
+
+@app.get("/api/v1/idps/sessions/{session_id}", tags=["Real-Time IDPS"])
+async def api_idps_session_detail(
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    sess = eng.session_manager.get_session(session_id)
+    if sess is None:
+        raise HTTPException(status_code=404, detail=f"Live session '{session_id}' not found.")
+    role = current_user["role"]
+    detail = sess.to_detail_dict()
+    detail["client_ip"] = mask_ip_for_role(detail["client_ip"], role)
+    for pkt in detail.get("packet_timeline", []):
+        pkt["src_ip"] = mask_ip_for_role(pkt["src_ip"], role)
+    flows = [f.to_dict() for f in eng.session_manager.get_session_flows(session_id)]
+    for fl in flows:
+        fl["client_ip"] = mask_ip_for_role(fl["client_ip"], role)
+    return {
+        "session": detail,
+        "flows": flows,
+        "explanation": build_decision_explanation(detail),
+    }
+
+
+@app.post("/api/v1/idps/sessions/{session_id}/block", tags=["Real-Time IDPS"])
+async def api_idps_block_session(
+    session_id: str,
+    req: ManualEnforcementRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    res = eng.manual_block_session(
+        session_id=session_id,
+        reason=req.reason,
+        actor=current_user["name"],
+        duration_sec=req.duration_sec,
+    )
+    if not res.get("success"):
+        raise HTTPException(status_code=404, detail=res.get("message", "Session not found"))
+    return res
+
+
+@app.post("/api/v1/idps/sessions/{session_id}/unblock", tags=["Real-Time IDPS"])
+async def api_idps_unblock_session(
+    session_id: str,
+    req: ManualEnforcementRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    return eng.manual_unblock_session(
+        session_id=session_id,
+        actor=current_user["name"],
+        note=req.reason,
+    )
+
+
+@app.get("/api/v1/idps/alerts", tags=["Real-Time IDPS"])
+async def api_idps_alerts(
+    limit: int = Query(default=50, ge=1, le=300),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    role = current_user["role"]
+    alerts = []
+    for a in eng.get_recent_alerts(limit=limit):
+        item = dict(a)
+        item["client_ip"] = mask_ip_for_role(item["client_ip"], role)
+        alerts.append(item)
+    return {"total": len(alerts), "alerts": alerts}
+
+
+@app.get("/api/v1/idps/incidents", tags=["Real-Time IDPS"])
+async def api_idps_incidents(
+    limit: int = Query(default=50, ge=1, le=300),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    role = current_user["role"]
+    incidents = []
+    for inc in eng.get_recent_incidents(limit=limit):
+        item = dict(inc)
+        item["client_ip"] = mask_ip_for_role(item["client_ip"], role)
+        incidents.append(item)
+    return {"total": len(incidents), "incidents": incidents}
+
+
+@app.get("/api/v1/idps/topology", tags=["Real-Time IDPS"])
+async def api_idps_topology(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    role = current_user["role"]
+    return eng.get_live_topology_data(mask_fn=lambda ip: mask_ip_for_role(ip, role))
+
+
+@app.post("/api/v1/idps/replay/start", tags=["Real-Time IDPS"])
+async def api_idps_start_replay(
+    req: ReplayStartRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    refs = ensure_reference_pcaps()
+    if req.file_name not in refs:
+        raise HTTPException(status_code=404, detail=f"Reference PCAP '{req.file_name}' not found.")
+    with open(refs[req.file_name], "rb") as f:
+        raw = f.read()
+    eng = get_idps_engine(auto_start=True)
+    return eng.start_pcap_replay(
+        pcap_bytes=raw,
+        speed_multiplier=req.speed_multiplier,
+        loop=req.loop,
+        session_hint=req.file_name,
+        inline_enforcement=req.inline_enforcement,
+    )
+
+
+@app.post("/api/v1/idps/capture/stop", tags=["Real-Time IDPS"])
+async def api_idps_stop_capture(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=False)
+    eng.stop_acquisition()
+    return {"stopped": True}
+
+
+@app.get("/api/v1/idps/rules", tags=["Admin Policy Management"])
+async def api_idps_list_rules(admin_user: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    rules = [r.to_dict() for r in eng.rule_engine.list_rules()]
+    return {"total": len(rules), "rules": rules}
+
+
+@app.post("/api/v1/idps/rules", tags=["Admin Policy Management"])
+async def api_idps_upsert_rule(
+    req: SecurityRuleRequest,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    import uuid as _uuid
+    eng = get_idps_engine(auto_start=True)
+    rid = req.rule_id or f"RULE-{_uuid.uuid4().hex[:6].upper()}"
+    rule = SecurityRule(
+        rule_id=rid,
+        name=req.name,
+        description=req.description,
+        conditions=req.conditions,
+        action=EnforcementAction(req.action),
+        scope=EnforcementScope(req.scope),
+        priority=req.priority,
+        enabled=req.enabled,
+        expires_at=req.expires_at,
+        created_by=admin_user["name"],
+        block_duration_sec=req.block_duration_sec,
+        mitre_id=req.mitre_id,
+    )
+    saved = eng.upsert_rule(rule, persist=True, actor=admin_user["name"])
+    return {"success": True, "rule": saved.to_dict()}
+
+
+@app.delete("/api/v1/idps/rules/{rule_id}", tags=["Admin Policy Management"])
+async def api_idps_delete_rule(
+    rule_id: str,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    ok = eng.delete_rule(rule_id, persist=True, actor=admin_user["name"])
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Rule '{rule_id}' not found.")
+    return {"deleted": True, "rule_id": rule_id}
+
+
+@app.get("/api/v1/idps/policies", tags=["Admin Policy Management"])
+async def api_idps_get_policies(admin_user: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    return {
+        "automation_policy": eng.automation_policy.to_dict(),
+        "buffer_config": eng.buffer_config.to_dict(),
+    }
+
+
+@app.patch("/api/v1/idps/policies/automation", tags=["Admin Policy Management"])
+async def api_idps_update_automation_policy(
+    req: AutomationPolicyRequest,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    policy = AutomationPolicy(
+        human_action=AutomationPolicyAction(req.human_action),
+        unauthorized_bot_action=AutomationPolicyAction(req.unauthorized_bot_action),
+        authorized_bot_action=AutomationPolicyAction(req.authorized_bot_action),
+        unauthorized_agent_action=AutomationPolicyAction(req.unauthorized_agent_action),
+        authorized_agent_action=AutomationPolicyAction(req.authorized_agent_action),
+        uncertain_action=AutomationPolicyAction(req.uncertain_action),
+        min_confidence_for_enforcement=req.min_confidence_for_enforcement,
+        uncertainty_threshold=req.uncertainty_threshold,
+        authorized_bot_ips=set(req.authorized_bot_ips),
+        authorized_agent_ips=set(req.authorized_agent_ips),
+        authorized_snis=set(req.authorized_snis),
+        authorized_ja3s=set(req.authorized_ja3s),
+        block_duration_sec=req.block_duration_sec,
+    )
+    eng.update_automation_policy(policy, persist=True, actor=admin_user["name"])
+    return {"success": True, "automation_policy": policy.to_dict()}
+
+
+@app.patch("/api/v1/idps/policies/buffer", tags=["Admin Policy Management"])
+async def api_idps_update_buffer_config(
+    req: BufferConfigRequest,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    eng = get_idps_engine(auto_start=True)
+    cfg = BufferConfig(
+        max_packets_per_session=req.max_packets_per_session,
+        max_bytes_per_session=req.max_bytes_per_session,
+        max_total_buffer_bytes=req.max_total_buffer_bytes,
+        max_simultaneously_held_sessions=req.max_simultaneously_held_sessions,
+        max_hold_duration_sec=req.max_hold_duration_sec,
+        max_analysis_duration_sec=req.max_analysis_duration_sec,
+        session_inactivity_timeout_sec=req.session_inactivity_timeout_sec,
+        monitored_duration_sec=req.monitored_duration_sec,
+        timeout_failure_policy=FailurePolicy(req.timeout_failure_policy),
+        overflow_failure_policy=FailurePolicy(req.overflow_failure_policy),
+        engine_unavailable_policy=FailurePolicy(req.engine_unavailable_policy),
+    )
+    eng.update_buffer_config(cfg, persist=True, actor=admin_user["name"])
+    return {"success": True, "buffer_config": cfg.to_dict()}

@@ -195,37 +195,93 @@ def render_page():
             st.dataframe(pd.DataFrame(hist_rows), use_container_width=True, hide_index=True)
 
     with col_roadmap:
-        # Disabled Live capture card
-        st.markdown("""
-        <div class="soc-card" style="opacity: 0.85; border: 1px dashed #334155;">
-            <div class="soc-card-title">
-                <span style="color: #94A3B8;">2. LIVE CAPTURE (ROADMAP)</span>
-                <span style="font-size: 0.65rem; background: #1E293B; color: #F5A623; padding: 0.15rem 0.4rem; border-radius: 4px;">PLANNED</span>
+        # Real-Time Packet Acquisition & Replay Controller (replaces former disabled Roadmap box)
+        from backend.idps import get_idps_engine, get_platform_probe
+        from backend.pcap_parser import ensure_reference_pcaps
+
+        eng = get_idps_engine(auto_start=True)
+        probe = get_platform_probe()
+        m_live = eng.get_health_and_metrics()
+        caps = m_live["enforcement_capabilities"]
+
+        st.markdown(
+            f"""
+            <div class="soc-card" style="border-left: 4px solid #38BDF8;">
+                <div class="soc-card-title">
+                    <span style="color: #F8FAFC;">2. REAL-TIME ACQUISITION & REPLAY</span>
+                    <span style="font-size: 0.65rem; background: rgba(46,204,113,0.18); color: #2ECC71; padding: 0.15rem 0.45rem; border-radius: 4px; font-weight:700;">LIVE READY</span>
+                </div>
+                <div style="font-size: 0.78rem; color: #CBD5E1; line-height: 1.45; margin-bottom: 0.65rem;">
+                    Stream PCAPs continuously through the stateful IDPS engine or attach a passive NIC sniffer.
+                    <strong>Host network settings are never auto-modified.</strong>
+                </div>
+                <div style="background: #080D17; padding: 0.55rem 0.7rem; border-radius: 6px; border: 1px solid #1E293B; font-size: 0.72rem; color: #94A3B8; line-height: 1.5;">
+                    <div>• Active Mode: <code style="color:#38BDF8;">{m_live['mode']}</code></div>
+                    <div>• Inline Blocking Active: <code>{caps.get('supports_real_blocking')}</code> ({caps.get('adapter_name')})</div>
+                    <div>• OS Sniffing (Scapy): <code>{probe['passive_scapy_available']}</code> • WinDivert: <code>{probe['windows_windivert_available']}</code> • NFQUEUE: <code>{probe['linux_nfqueue_available']}</code></div>
+                </div>
             </div>
-            <div style="font-size: 0.78rem; color: #94A3B8; line-height: 1.45; margin-bottom: 0.8rem;">
-                Direct promiscuous mode packet sniffing via <code>AF_PACKET</code> or eBPF rings for sub-second real-time streaming classification.
-            </div>
-            <div style="background: #080D17; padding: 0.6rem; border-radius: 6px; border: 1px solid #1E293B; font-size: 0.72rem; color: #64748B;">
-                <div>• Interface: <code>eth0 / wlan0</code></div>
-                <div>• Zero-copy ring buffer</div>
-                <div>• eBPF flow pre-filtering</div>
-                <div>• Real-time sliding window queue</div>
-            </div>
-            <div style="margin-top: 0.8rem;">
-                <button disabled style="width: 100%; background: #1E293B; border: 1px solid #334155; color: #64748B; padding: 0.4rem; border-radius: 6px; font-size: 0.75rem; cursor: not-allowed;">
-                    Start Live Monitor (Disabled in Demo)
-                </button>
-            </div>
-            <div class="demo-tag" style="margin-top: 0.6rem;">architecture roadmap spec</div>
-        </div>
-        """, unsafe_allow_html=True)
+            """,
+            unsafe_allow_html=True,
+        )
+
+        acq_mode = st.radio(
+            "Acquisition Mode",
+            ["PCAP Replay (Inline Gateway)", "PCAP Replay (Passive Monitor)", "Passive Live NIC Capture"],
+            key="u_acq_mode",
+        )
+
+        if "PCAP Replay" in acq_mode:
+            refs = ensure_reference_pcaps()
+            rep_file = st.selectbox("Select PCAP to Stream:", list(refs.keys()), key="u_rep_file")
+            rep_speed = st.select_slider("Replay Speed:", options=[1.0, 5.0, 20.0, 50.0, 100.0], value=20.0, key="u_rep_speed")
+            rep_loop = st.checkbox("Loop Continuously", value=False, key="u_rep_loop")
+            inline_flag = "Inline" in acq_mode
+            if not inline_flag:
+                st.caption("Passive mode observes & alerts only — it never claims wire blocking.")
+
+            c_r1, c_r2 = st.columns(2)
+            with c_r1:
+                if st.button("▶️ Start Stream", type="primary", use_container_width=True, key="u_start_rep"):
+                    with open(refs[rep_file], "rb") as f:
+                        eng.start_pcap_replay(
+                            pcap_bytes=f.read(),
+                            speed_multiplier=float(rep_speed),
+                            loop=rep_loop,
+                            session_hint=rep_file,
+                            inline_enforcement=inline_flag,
+                        )
+                    st.success(f"Streaming {rep_file} ({rep_speed}x)")
+            with c_r2:
+                if st.button("⏹️ Stop Stream", use_container_width=True, key="u_stop_rep"):
+                    eng.stop_acquisition()
+                    st.info("Stopped active replay.")
+        else:
+            st.warning("Passive NIC capture observes traffic without blocking wire packets. Requires Npcap (Windows) or CAP_NET_RAW (Linux).")
+            ifaces = [f"{i['name']} ({i['ipv4'] or 'no-ip'})" for i in probe["interfaces"]]
+            sel_if = st.selectbox("Network Interface:", ifaces or ["default"], key="u_nic_sel")
+            iface_name = sel_if.split(" (")[0] if sel_if != "default" else None
+            c_n1, c_n2 = st.columns(2)
+            with c_n1:
+                if st.button("📡 Start Passive Sniff", type="primary", use_container_width=True, key="u_start_nic"):
+                    res = eng.start_passive_capture(interface=iface_name)
+                    if res["started"]:
+                        st.success(res["message"])
+                    else:
+                        st.error(res["message"])
+            with c_n2:
+                if st.button("⏹️ Stop Sniff", use_container_width=True, key="u_stop_nic"):
+                    eng.stop_acquisition()
+                    st.info("Stopped passive sniffer.")
+            if m_live.get("live_capture_error"):
+                st.error(m_live["live_capture_error"])
 
         # Feature Reference Panel
         st.markdown("""
         <div class="soc-card">
             <div class="soc-card-title">
                 <span>BEHAVIORAL FEATURE SET</span>
-                <span style="color: #8B5CF6;">34 Metrics</span>
+                <span style="color: #8B5CF6;">28 Canonical Metrics</span>
             </div>
             <div style="font-size: 0.75rem; color: #CBD5E1; line-height: 1.4;">
                 Our nfstream-derived feature vector extracts purely passive flow statistics:

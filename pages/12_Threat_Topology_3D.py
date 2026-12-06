@@ -25,7 +25,8 @@ from components.badges import (
     render_privacy_status_chip
 )
 from components.cards import render_kpi_card
-from components.charts import plot_3d_threat_topology_graph
+from components.charts import plot_3d_threat_topology_graph, plot_3d_live_topology_graph
+from backend.idps import get_idps_engine
 
 
 def render_page():
@@ -36,22 +37,56 @@ def render_page():
     is_masking = st.session_state.get("privacy_masking_enabled", True)
 
     # 1. Header with Role & Privacy Status
-    st.markdown(f"""
-    <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 1.25rem;">
-        <div>
-            <h1 style="font-size: 1.85rem; font-weight: 700; color: #F8FAFC; margin-bottom: 0.2rem;">
-                🌐 Interactive 3D Threat Graph & Attack Surface Topology
-            </h1>
-            <div style="color: #94A3B8; font-size: 0.88rem;">
-                Spherical & Behavioral 3D WebGL Visualization mapping Autonomous AI Browsing Agents, Scripted Automation, and Human Endpoints.
-            </div>
-        </div>
-        <div style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.4rem;">
-            {render_role_badge(curr_role)}
-            {render_privacy_status_chip(masked=(curr_role == 'analyst' and is_masking))}
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        f'<div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 1.25rem;">'
+        f'<div><h1 style="font-size: 1.85rem; font-weight: 700; color: #F8FAFC; margin-bottom: 0.2rem;">🌐 Interactive 3D Threat Graph &amp; Attack Surface Topology</h1>'
+        f'<div style="color: #94A3B8; font-size: 0.88rem;">Real-Time Logical Flow Enforcement Topology &amp; Historical Attack Surface Visualization.</div></div>'
+        f'<div style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.4rem;">'
+        f'{render_role_badge(curr_role)}{render_privacy_status_chip(masked=(curr_role == "analyst" and is_masking))}'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    topo_source = st.radio(
+        "Topology Telemetry Source:",
+        ["Historical Attack Surface Dataset", "Live Real-Time IDPS Traffic"],
+        horizontal=True,
+        key="topo_source_radio",
+    )
+
+    if topo_source == "Live Real-Time IDPS Traffic":
+        eng = get_idps_engine(auto_start=True)
+        live_topo = eng.get_live_topology_data(mask_fn=lambda ip: format_ip(ip, role=curr_role))
+        st.info(f"ℹ️ **Logical Topology Notice:** {live_topo['topology_disclaimer']}")
+
+        lk1, lk2, lk3, lk4 = st.columns(4)
+        edges_live = live_topo["edges"]
+        blocked_e = sum(1 for e in edges_live if e["state"] == "BLOCKED")
+        held_e = sum(1 for e in edges_live if e["state"] in ("HELD", "UNDER_ANALYSIS", "SUSPICIOUS"))
+        with lk1:
+            render_kpi_card("Active Clients", f"{live_topo['total_clients']}", "Observed live sources", "Unique observed client IPs")
+        with lk2:
+            render_kpi_card("Destinations", f"{live_topo['total_destinations']}", "Observed endpoints", "Unique observed server IPs/SNIs")
+        with lk3:
+            render_kpi_card("Held / Suspicious", f"{held_e}", "Isolated flows", "Connections currently under analysis or suspicious")
+        with lk4:
+            render_kpi_card("Blocked Flows", f"{blocked_e}", "Enforced blocks", "Connections terminated/blocked by policy")
+
+        if edges_live:
+            fig_live = plot_3d_live_topology_graph(live_topo, show_edges=True, height=680)
+            st.plotly_chart(fig_live, use_container_width=True, config={"scrollZoom": True, "displayModeBar": True})
+            st.markdown(
+                """
+                <div style="background: rgba(18, 26, 43, 0.7); border: 1px solid #1E293B; border-radius: 6px; padding: 0.5rem 1rem; font-size: 0.78rem; color: #94A3B8; display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
+                    <span><strong style="color:#2ECC71;">● ALLOWED / ACTIVE</strong> &nbsp;|&nbsp; <strong style="color:#38BDF8;">● MONITORED</strong> &nbsp;|&nbsp; <strong style="color:#FB923C;">● HELD / ANALYSIS</strong> &nbsp;|&nbsp; <strong style="color:#FACC15;">● SUSPICIOUS</strong> &nbsp;|&nbsp; <strong style="color:#F43F5E;">● BLOCKED</strong></span>
+                    <span>Logical inferred flow graph (not verified physical L1/L2 wiring)</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            st.warning("No live IDPS flows observed yet. Start a PCAP replay or test probe from the Command Center to populate the live 3D graph.")
+        return
 
     # 2. Controls & Configuration Panel
     st.markdown("""

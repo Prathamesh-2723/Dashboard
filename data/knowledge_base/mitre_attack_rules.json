@@ -86,5 +86,49 @@
     "mitre_snippet": "Ambiguous or novel traffic patterns that blend human interaction with automated tooling may sit near classifier decision boundaries, resembling masquerading or zero-day agent frameworks.",
     "diagnostic_template": "When the classifier's top posterior probability drops below the configured uncertainty threshold (default 0.65), the pipeline refuses to issue a blind high-confidence verdict and flags the window as UNCERTAIN for human-in-the-loop analyst review. This provides lightweight zero-day resilience on standard CPU hardware.",
     "mitigation": "Inspect per-window probability timelines and local SHAP attributions in Session Investigation, then escalate verified novel traces into the offline retraining queue."
+  },
+  {
+    "id": "kb_exploit_public_app",
+    "mitre_id": "T1190",
+    "mitre_name": "Exploit Public-Facing Application",
+    "mitre_tactic": "Initial Access",
+    "target_classes": ["BOT", "AI-AGENT"],
+    "keywords": ["sql injection", "sqli", "union select", "log4j", "jndi", "rce", "exploit", "blocked", "signature", "payload", "injection"],
+    "mitre_snippet": "Adversaries attempt to exploit weaknesses in Internet-facing applications using SQL injection, JNDI remote code execution (Log4Shell), or command injection payloads delivered over HTTP/TCP streams.",
+    "diagnostic_template": "Deterministic signature matching or TCP stream reassembly identified confirmed exploit syntax in visible cleartext payloads. Inline prevention immediately transitions the affected session to BLOCKED, discards held buffers, and emits TCP RST termination without waiting for ML window completion.",
+    "mitigation": "Keep deterministic signature rules active ahead of ML windows, inspect TCP stream reassembly logs for split-segment evasion attempts, and patch vulnerable application endpoints."
+  },
+  {
+    "id": "kb_network_scanning",
+    "mitre_id": "T1046",
+    "mitre_name": "Network Service Discovery",
+    "mitre_tactic": "Discovery",
+    "target_classes": ["BOT"],
+    "keywords": ["xmas", "null scan", "syn fin", "port scan", "reconnaissance", "malformed", "tcp flags", "probe", "anomaly"],
+    "mitre_snippet": "Adversaries send malformed or illegal TCP flag combinations (Xmas FIN+PSH+URG, NULL flags, SYN+FIN) to enumerate open ports, firewall rules, and OS TCP stack fingerprints.",
+    "diagnostic_template": "Protocol anomaly inspection detected illegal TCP control flag combinations violating RFC 793 state semantics. Confirming repeated scan probes or deterministic Xmas/SYN+FIN signatures triggers immediate session isolation or blocking.",
+    "mitigation": "Block anomalous TCP flag probes immediately at the ingress sensor and correlate source IPs across behavioral sessions."
+  },
+  {
+    "id": "kb_directory_traversal",
+    "mitre_id": "T1083",
+    "mitre_name": "File and Directory Discovery",
+    "mitre_tactic": "Discovery",
+    "target_classes": ["BOT", "AI-AGENT"],
+    "keywords": ["traversal", "etc/passwd", "win.ini", "directory", "path", "file", "dot dot"],
+    "mitre_snippet": "Adversaries issue relative path traversal sequences (../../etc/passwd) to read sensitive configuration files and credentials outside the web root.",
+    "diagnostic_template": "Relative path sequences triggered session isolation (HELD) followed by deep inspection confirming sensitive system file traversal targets, resulting in session-level blocking and buffer discard.",
+    "mitigation": "Enforce canonical path validation at web applications and maintain session-level inline blocking on confirmed traversal attempts."
+  },
+  {
+    "id": "kb_udp_dos_probe",
+    "mitre_id": "T1498",
+    "mitre_name": "Network Denial of Service",
+    "mitre_tactic": "Impact",
+    "target_classes": ["BOT"],
+    "keywords": ["udp", "amplification", "monlist", "ssdp", "flood", "isolated packet", "drop packet", "malformed"],
+    "mitre_snippet": "Adversaries transmit malformed or amplification UDP datagrams to trigger service degradation or probe stateless reflection vectors.",
+    "diagnostic_template": "Because UDP is stateless, an isolated harmful UDP datagram can be selectively dropped (DROP_PACKET) without corrupting an ongoing byte stream, while remaining buffered traffic is independently inspected before release and monitoring sensitivity is increased.",
+    "mitigation": "Drop isolated malformed UDP datagrams inline, elevate session monitoring sensitivity, and escalate to session blocking if repeated probes occur."
   }
 ]

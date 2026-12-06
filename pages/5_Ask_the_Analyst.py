@@ -28,14 +28,24 @@ def render_page():
     </div>
     """, unsafe_allow_html=True)
 
-    # Active session context badge
-    active_sess = st.session_state.get("selected_session_id", "SES-AI--01")
+    # Active session context selector (supports BOTH live IDPS sessions and historical sessions)
+    from backend.idps import get_idps_engine
+    eng = get_idps_engine(auto_start=False)
+    live_ids = [s.session_id for s in eng.session_manager.list_sessions()]
+    hist_ids = get_session_summaries()["session_id"].tolist()
+    all_ctx_ids = live_ids + hist_ids
+    default_ctx = st.session_state.get("selected_session_id", all_ctx_ids[0] if all_ctx_ids else "SES-AI--01")
+    ctx_idx = all_ctx_ids.index(default_ctx) if default_ctx in all_ctx_ids else 0
+    active_sess = st.selectbox("Active Investigation Context (Live IDPS or Historical Session):", options=all_ctx_ids, index=ctx_idx, key="rag_ctx_picker")
+    st.session_state["selected_session_id"] = active_sess
+    ctx_kind = "Live Real-Time IDPS Session" if active_sess.startswith("SES-RT-") else "Historical Behavioral Session"
+
     st.markdown(f"""
     <div style="background: #121A2B; border: 1px solid #1E293B; border-radius: 8px; padding: 0.6rem 0.9rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between;">
         <div style="display: flex; align-items: center; gap: 0.6rem;">
             <span style="font-size: 0.72rem; color: #94A3B8; text-transform: uppercase; font-weight: 700;">Active Context:</span>
             <code style="color: #38BDF8; font-size: 0.85rem; font-weight: 600;">{active_sess}</code>
-            <span style="font-size: 0.75rem; color: #64748B;">(AI-AGENT Browsing Session)</span>
+            <span style="font-size: 0.75rem; color: #64748B;">({ctx_kind} • Advisory Only)</span>
         </div>
         <div>
             {render_grounded_badge()}
