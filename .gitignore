@@ -9,4 +9,9 @@ venv/
 .venv/
 models/*.pkl
 data/soc_backend.db
+*.db-wal
+*.db-shm
+data/idps_service.lock
+data/captures/*.pcap
+
 
