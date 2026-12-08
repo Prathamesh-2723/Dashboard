@@ -55,3 +55,59 @@ class HealthResponse(BaseModel):
     sessions_stored: int
     rag_documents: int
     reference_pcaps: int
+
+
+class SecurityRuleRequest(BaseModel):
+    rule_id: Optional[str] = None
+    name: str = Field(..., min_length=2, max_length=160)
+    description: str = Field(default="")
+    conditions: Dict[str, Any] = Field(default_factory=dict)
+    action: str = Field(default="BLOCK_SESSION")
+    scope: str = Field(default="SESSION")
+    priority: int = Field(default=100, ge=1, le=10000)
+    enabled: bool = Field(default=True)
+    expires_at: Optional[float] = None
+    block_duration_sec: int = Field(default=600, ge=0, le=86400 * 7)
+    mitre_id: Optional[str] = None
+
+
+class ManualEnforcementRequest(BaseModel):
+    reason: str = Field(default="Manual SOC analyst enforcement action", min_length=2, max_length=500)
+    duration_sec: int = Field(default=600, ge=0, le=86400 * 7)
+
+
+class ReplayStartRequest(BaseModel):
+    file_name: str = Field(..., description="Reference PCAP filename")
+    speed_multiplier: float = Field(default=20.0, ge=0.0, le=1000.0)
+    loop: bool = Field(default=False)
+    inline_enforcement: bool = Field(default=True)
+
+
+class AutomationPolicyRequest(BaseModel):
+    human_action: str = Field(default="ALLOW")
+    unauthorized_bot_action: str = Field(default="BLOCK_SESSION")
+    authorized_bot_action: str = Field(default="ALLOW")
+    unauthorized_agent_action: str = Field(default="BLOCK_SESSION")
+    authorized_agent_action: str = Field(default="ALLOW")
+    uncertain_action: str = Field(default="ESCALATE_FOR_REVIEW")
+    min_confidence_for_enforcement: float = Field(default=0.72, ge=0.50, le=0.99)
+    uncertainty_threshold: float = Field(default=0.65, ge=0.50, le=0.95)
+    authorized_bot_ips: List[str] = Field(default_factory=list)
+    authorized_agent_ips: List[str] = Field(default_factory=list)
+    authorized_snis: List[str] = Field(default_factory=list)
+    authorized_ja3s: List[str] = Field(default_factory=list)
+    block_duration_sec: int = Field(default=600, ge=10, le=86400 * 7)
+
+
+class BufferConfigRequest(BaseModel):
+    max_packets_per_session: int = Field(default=256, ge=8, le=10000)
+    max_bytes_per_session: int = Field(default=2 * 1024 * 1024, ge=4096, le=64 * 1024 * 1024)
+    max_total_buffer_bytes: int = Field(default=32 * 1024 * 1024, ge=65536, le=512 * 1024 * 1024)
+    max_simultaneously_held_sessions: int = Field(default=64, ge=1, le=2048)
+    max_hold_duration_sec: float = Field(default=5.0, ge=0.2, le=60.0)
+    max_analysis_duration_sec: float = Field(default=3.0, ge=0.1, le=30.0)
+    session_inactivity_timeout_sec: float = Field(default=120.0, ge=10.0, le=3600.0)
+    monitored_duration_sec: float = Field(default=60.0, ge=5.0, le=3600.0)
+    timeout_failure_policy: str = Field(default="FAIL_CLOSED")
+    overflow_failure_policy: str = Field(default="FAIL_CLOSED")
+    engine_unavailable_policy: str = Field(default="FAIL_OPEN")

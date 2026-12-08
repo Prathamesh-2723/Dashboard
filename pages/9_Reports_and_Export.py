@@ -136,7 +136,90 @@ def render_page():
     df = get_dataset()
     sessions_df = get_session_summaries()
 
-    # Session Selector
+    # Support exporting forensic reports for LIVE IDPS sessions as well as historical captures
+    from backend.idps import get_idps_engine
+    from backend.explainer import build_decision_explanation
+    from data_layer import format_ip
+
+    eng = get_idps_engine(auto_start=False)
+    live_sessions = eng.session_manager.list_sessions()
+    report_src = st.radio(
+        "Report Source:",
+        ["Historical PCAP Capture Session", "Live Real-Time IDPS Session"],
+        horizontal=True,
+        key="rep_source_radio",
+    )
+
+    if report_src == "Live Real-Time IDPS Session":
+        if not live_sessions:
+            st.info("No live IDPS sessions recorded yet. Run a PCAP replay or live capture first.")
+            return
+        live_ids = [s.session_id for s in live_sessions]
+        chosen_live = st.selectbox("Select Live IDPS Session for Forensic Export:", live_ids, key="rep_live_pick")
+        sess_obj = eng.session_manager.get_session(chosen_live)
+        detail = sess_obj.to_detail_dict()
+        exp = build_decision_explanation(detail)
+        curr_role = st.session_state.get("user_role", "analyst")
+
+        ev_md = "\n".join([f"- {e}" for e in exp["evidence"]]) or "- No threat indicators triggered."
+        shap_md = (
+            "\n".join([f"- **{f['feature']}** = `{f['observed_value']}` (SHAP `{f['shap_value']:+.4f}`)" for f in exp["top_shap_factors"]])
+            if exp["shap_applicable"]
+            else f"- _{exp['shap_note']}_"
+        )
+        mitre_md = "\n".join([f"- **{m['mitre_id']}** ({m.get('mitre_tactic', '')}): {m.get('mitre_name', '')}" for m in exp["mitre_mappings"]]) or "- None mapped."
+
+        live_md = f"""# REAL-TIME IDPS FORENSIC INCIDENT REPORT
+**Session ID:** `{detail['session_id']}`  
+**Client Endpoint:** `{format_ip(detail['client_ip'], role=curr_role)}`  
+**Destinations:** `{', '.join(detail['destination_ips']) or 'N/A'}`  
+**Session State:** **{detail['state']}**  
+**Enforcement Action:** **{detail['current_enforcement_action']}**  
+**Decision Origin:** `{exp['decision_source']}`  
+
+---
+
+## 1. Classification, Threat & Authorization Separation
+- **Behavioral Classification:** **{detail['predicted_class']}** ({detail['classification_confidence']*100:.1f}% confidence)
+- **Authorization Status:** `{detail['authorization_status']}`
+- **Threat Severity:** **{detail['threat_severity']}** (Score: {detail['threat_score']:.2f})
+
+## 2. Observed vs Enforced Traffic Accounting
+- **Observed Packets:** {detail['total_packets']:,} (In: {detail['in_packets']:,} | Out: {detail['out_packets']:,})
+- **Forwarded Packets:** {detail['forwarded_packets']:,} (Released after buffer clearance: {detail['released_packets']:,})
+- **Buffered Packets:** {detail['buffered_packets']:,}
+- **Dropped / Rejected Packets:** {detail['dropped_packets']:,}
+
+## 3. Decision Reasoning & Evidence
+- **Why Suspicious:** {exp['why_suspicious']}
+- **Why Held:** {exp['why_held']}
+- **Why Packet Dropped:** {exp['why_packet_dropped']}
+- **Why Blocked:** {exp['why_blocked']}
+
+### Supporting Evidence
+{ev_md}
+
+## 4. Explainable AI (SHAP — ML Predictions Only)
+{shap_md}
+
+## 5. MITRE ATT&CK Mappings
+{mitre_md}
+
+## 6. Uncertainty & Visibility Caveats
+- {'; '.join(exp['uncertainty_notes'])}
+"""
+        st.download_button(
+            "📥 Download Live IDPS Forensic Report (.md)",
+            data=live_md,
+            file_name=f"idps_forensic_report_{chosen_live}.md",
+            mime="text/markdown",
+            type="primary",
+        )
+        with st.expander("👁️ Preview Live IDPS Forensic Report", expanded=True):
+            st.markdown(live_md)
+        return
+
+    # Session Selector (existing historical report flow preserved)
     session_list = sessions_df["session_id"].tolist()
     default_session = st.session_state.get("selected_session_id", session_list[0])
     s_idx = session_list.index(default_session) if default_session in session_list else 0

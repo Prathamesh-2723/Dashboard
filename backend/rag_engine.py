@@ -79,12 +79,85 @@ class OfflineMITRERAGEngine:
             results.append(doc)
         return results
 
+    def _query_live_session(self, question: str, session_context: str) -> Optional[Dict[str, Any]]:
+        """Grounds RAG responses directly against an active/live real-time IDPS session."""
+        try:
+            from backend.idps.pipeline import get_idps_engine
+            from backend.explainer import build_decision_explanation
+            eng = get_idps_engine(auto_start=False)
+            sess = eng.session_manager.get_session(session_context)
+            if sess is None:
+                return None
+            detail = sess.to_detail_dict()
+            exp = build_decision_explanation(detail)
+        except Exception:
+            return None
+
+        pred_cls = detail["predicted_class"]
+        state = detail["state"]
+        source = detail["decision_source"]
+        conf = float(detail["classification_confidence"])
+        query_for_kb = f"{question} {detail.get('blocking_reason', '')} {exp['why_suspicious']}"
+        hits = self.retrieve(query_for_kb, session_class=pred_cls if pred_cls != "UNCERTAIN" else None, top_k=2)
+        best = hits[0] if hits else {
+            "mitre_id": "T1071.001",
+            "mitre_name": "Application Layer Protocol: Web Protocols",
+            "mitre_tactic": "Command and Control",
+            "mitre_snippet": "Grounded IDPS live telemetry investigation.",
+            "diagnostic_template": exp["why_suspicious"],
+            "mitigation": "Monitor session telemetry and review enforcement evidence.",
+            "retrieval_score": 0.0,
+        }
+
+        if exp["shap_applicable"] and exp["top_shap_factors"]:
+            ev_tags = [
+                f"{f['feature']} ({f['observed_value']:.2f} | SHAP {f['shap_value']:+.2f})"
+                for f in exp["top_shap_factors"][:3]
+            ]
+        else:
+            ev_tags = [f"Decision Source: {source} (SHAP not fabricated for deterministic rules)"] + exp["evidence"][:2]
+
+        answer_text = (
+            f"**Live IDPS Session `{session_context}` — State: `{state}` | Class: `{pred_cls}` "
+            f"({conf*100:.1f}% conf) | Auth: `{detail['authorization_status']}` | Decision Source: `{source}`**\n\n"
+            f"- **Suspicious / Threat Trigger:** {exp['why_suspicious']}\n"
+            f"- **Session Hold Status:** {exp['why_held']}\n"
+            f"- **Packet Rejection Status:** {exp['why_packet_dropped']}\n"
+            f"- **Blocking Status:** {exp['why_blocked']}\n"
+            f"- **Packet Accounting:** Observed={detail['total_packets']} | Forwarded={detail['forwarded_packets']} "
+            f"| Released={detail['released_packets']} | Dropped={detail['dropped_packets']} | Buffered={detail['buffered_packets']}\n"
+            f"- **SHAP Status:** {exp['shap_note']}\n"
+            f"- **Uncertainty Notes:** {'; '.join(exp['uncertainty_notes'])}\n\n"
+            f"**MITRE ATT&CK Guidance ({best['mitre_id']} — {best['mitre_name']}):** {best['diagnostic_template']}\n\n"
+            f"**Recommended Mitigation:** {best['mitigation']}"
+        )
+
+        return {
+            "answer": answer_text,
+            "grounded": True,
+            "mitre_id": best["mitre_id"],
+            "mitre_name": best["mitre_name"],
+            "mitre_tactic": best["mitre_tactic"],
+            "mitre_snippet": best["mitre_snippet"],
+            "evidence_features": ev_tags,
+            "verification_status": (
+                f"Grounded in live IDPS state for {session_context} (Source: {source}, "
+                f"TF-IDF similarity: {best.get('retrieval_score', 0.0):.2f}). Note: RAG advisory only; never makes autonomous blocking decisions."
+            ),
+            "retrieval_score": best.get("retrieval_score", 0.0),
+        }
+
     def query(self, question: str, session_context: Optional[str] = None) -> Dict[str, Any]:
         """
         Retrieves the best-matching MITRE ATT&CK knowledge chunk and synthesizes
         an empirically verified explanation grounded in the active session's real
-        SQLite telemetry and local SHAP attributions.
+        SQLite telemetry (or live IDPS session) and local SHAP attributions.
         """
+        if session_context and session_context.startswith("SES-RT-"):
+            live_ans = self._query_live_session(question, session_context)
+            if live_ans is not None:
+                return live_ans
+
         if session_context and session_context.startswith("SES-AGE-"):
             session_context = session_context.replace("SES-AGE-", "SES-AI--", 1)
         df = get_all_flow_windows_df()
