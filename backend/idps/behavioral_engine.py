@@ -26,6 +26,7 @@ Key principles enforced:
 
 from __future__ import annotations
 
+import ipaddress
 import threading
 import time
 from collections import defaultdict
@@ -46,6 +47,56 @@ from backend.idps.models import (
 from backend.idps.session_manager import BehavioralSession
 from backend.ml_engine import CLASSES, FEATURE_COLUMNS, predict_feature_dicts
 from backend.pcap_parser import _compute_shannon_entropy
+
+
+SYSTEM_DISCOVERY_PORTS = {67, 68, 123, 137, 138, 1900, 5353, 5355}
+
+
+def is_system_or_non_applicable_session(session: BehavioralSession) -> Tuple[bool, str]:
+    """
+    Identifies out-of-scope local discovery, multicast, broadcast, link-local,
+    and ICMP control traffic that should NOT be classified as Human/Bot/AI-Agent.
+    Such traffic is still recorded and inspected by the Rule & DPI engines.
+    """
+    with session.lock:
+        dst_ips = set(session.destination_ips)
+        dst_ports = set(session.destination_ports)
+        protocols = set(session.protocols)
+        group_key = session.session_group_key
+
+    # Explicit test/replay hints are always evaluated behaviorally
+    if group_key.startswith("HINT:"):
+        return False, ""
+
+    # Pure ICMP control traffic
+    if protocols and protocols == {"ICMP"}:
+        return True, "ICMP control traffic (non-applicable for Human/Bot/AI-Agent ML)"
+
+    # All destination IPs are multicast, broadcast, or link-local
+    if dst_ips:
+        all_sys_ip = True
+        for ip_s in dst_ips:
+            try:
+                ip_obj = ipaddress.IPv4Address(ip_s)
+                if not (
+                    ip_obj.is_multicast
+                    or ip_obj.is_link_local
+                    or ip_s == "255.255.255.255"
+                    or ip_s.endswith(".255")
+                ):
+                    all_sys_ip = False
+                    break
+            except ValueError:
+                all_sys_ip = False
+                break
+        if all_sys_ip:
+            return True, f"Local multicast/broadcast/link-local discovery traffic ({', '.join(sorted(dst_ips))})"
+
+    # Pure local discovery / infrastructure UDP ports (mDNS, SSDP, NetBIOS, DHCP, NTP, LLMNR)
+    if dst_ports and dst_ports.issubset(SYSTEM_DISCOVERY_PORTS) and protocols.issubset({"UDP"}):
+        return True, f"Local discovery/system UDP service ports ({sorted(dst_ports)})"
+
+    return False, ""
 
 
 class BehavioralMLEngine:
@@ -289,6 +340,35 @@ class BehavioralMLEngine:
         + optional ThreatDecision.
         """
         policy = self.get_policy()
+
+        # Skip redundant re-evaluation if no new packets arrived since last ML evaluation
+        with session.lock:
+            if not force and session.last_ml_eval_packet_count > 0 and session.total_packets == session.last_ml_eval_packet_count:
+                return None
+
+        # Separate out-of-scope local discovery / multicast / broadcast / ICMP system traffic
+        is_sys, sys_reason = is_system_or_non_applicable_session(session)
+        if is_sys:
+            now_ts = time.time()
+            with session.lock:
+                session.predicted_class = "SYSTEM"
+                session.classification_confidence = 0.0
+                session.class_probabilities = {"HUMAN": 0.0, "BOT": 0.0, "AI-AGENT": 0.0}
+                session.authorization_status = AuthorizationStatus.NOT_APPLICABLE
+                session.last_ml_eval_ts = now_ts
+                session.last_ml_eval_packet_count = session.total_packets
+            return {
+                "sufficient_evidence": False,
+                "non_applicable": True,
+                "features": {},
+                "predicted_class": "SYSTEM",
+                "confidence": 0.0,
+                "probabilities": {"HUMAN": 0.0, "BOT": 0.0, "AI-AGENT": 0.0},
+                "authorization_status": AuthorizationStatus.NOT_APPLICABLE.value,
+                "decision": None,
+                "uncertainty_reason": sys_reason,
+            }
+
         features = self.extract_session_window_features(session)
         if features is None:
             return None
@@ -303,6 +383,8 @@ class BehavioralMLEngine:
                 session.predicted_class = "UNCERTAIN"
                 session.classification_confidence = 0.0
                 session.authorization_status = AuthorizationStatus.UNKNOWN
+                session.last_ml_eval_ts = time.time()
+                session.last_ml_eval_packet_count = session.total_packets
             return {
                 "sufficient_evidence": False,
                 "features": features,
@@ -500,6 +582,7 @@ class BehavioralMLEngine:
             session.classification_confidence = conf
             session.authorization_status = auth_status
             session.last_ml_eval_ts = now_ts
+            session.last_ml_eval_packet_count = session.total_packets
             session.window_index += 1
             session.feature_history.append(
                 {

@@ -171,6 +171,7 @@ class IDPSEngine:
         self._metrics_lock = threading.Lock()
         self._started_at: float = time.time()
         self._total_observed: int = 0
+        self._total_passively_observed: int = 0
         self._total_forwarded: int = 0
         self._total_released: int = 0
         self._total_dropped: int = 0
@@ -489,6 +490,16 @@ class IDPSEngine:
         """Immediately halts all active interception/capture and clears held buffers safely."""
         self.stop_acquisition()
         dropped = self.buffer_manager.clear_all()
+        for sess in self.session_manager.list_sessions():
+            with sess.lock:
+                sess.current_buffered_packets = 0
+                sess.analysis_in_progress = False
+                if sess.state in (SessionState.HELD, SessionState.UNDER_ANALYSIS):
+                    sess.transition_to(
+                        SessionState.CLOSED,
+                        reason="Emergency stop halted interception and cleared held buffers",
+                        actor="EmergencyStop",
+                    )
         if self.enable_recording:
             self.recorder.flush(timeout=2.0)
         return {
@@ -1254,7 +1265,11 @@ class IDPSEngine:
                             self.buffer_config.timeout_failure_policy,
                             f"Max hold duration exceeded ({self.buffer_config.max_hold_duration_sec:.1f}s)",
                         )
-                self.session_manager.expire_inactive_sessions()
+                expired_ids = self.session_manager.expire_inactive_sessions()
+                for sid in expired_ids:
+                    exp_sess = self.session_manager.get_session(sid)
+                    if exp_sess is not None:
+                        self._enqueue_db("session", exp_sess.to_summary_dict())
             except Exception:
                 pass
 
@@ -1274,19 +1289,27 @@ class IDPSEngine:
                 self._held_durations_ms.append(pkt.hold_duration_ms)
         ok = self.adapter.forward_packet(pkt, released_from_buffer=released)
         pkt.processing_latency_ms = (time.perf_counter() - pkt.received_at) * 1000.0
+        is_active_forward = bool(ok and self.adapter.supports_real_blocking)
         with session.lock:
-            if ok:
+            if is_active_forward:
                 session.forwarded_packets += 1
                 if released:
                     session.released_packets += 1
                 if flow is not None:
                     flow.forwarded_packets += 1
-            session.record_packet_event(pkt, note="Released from buffer" if released else "Forwarded immediately")
+            note = (
+                "Passively observed (no inline forwarding control)"
+                if not self.adapter.supports_real_blocking
+                else ("Released from buffer" if released else "Forwarded immediately")
+            )
+            session.record_packet_event(pkt, note=note)
         with self._metrics_lock:
-            if ok:
+            if is_active_forward:
                 self._total_forwarded += 1
                 if released:
                     self._total_released += 1
+            elif ok:
+                self._total_passively_observed += 1
         if self.enable_recording:
             if released and ok:
                 self.recorder.record_lifecycle_transition(
@@ -1605,6 +1628,7 @@ class IDPSEngine:
             normal_lats = list(self._normal_latencies_ms)
             held_durs = list(self._held_durations_ms)
             total_obs = self._total_observed
+            total_passive = self._total_passively_observed
             total_fwd = self._total_forwarded
             total_rel = self._total_released
             total_drp = self._total_dropped
@@ -1679,9 +1703,10 @@ class IDPSEngine:
             "incoming_bps": round((recent_in_b * 8.0) / sample_span, 1),
             "outgoing_bps": round((recent_out_b * 8.0) / sample_span, 1),
             "throughput_bps": round(((recent_in_b + recent_out_b) * 8.0) / sample_span, 1),
-            # Strict Observed vs Recorded vs Forwarded vs Dropped vs Held Accounting
+            # Strict Observed vs Recorded vs Passively Observed vs Actively Forwarded Accounting
             "total_observed_packets": total_obs,
             "total_recorded_packets": rec_stats["observations_persisted"],
+            "total_passively_observed_packets": total_passive,
             "total_forwarded_packets": total_fwd,
             "total_released_packets": total_rel,
             "total_dropped_packets": total_drp,
@@ -1699,6 +1724,7 @@ class IDPSEngine:
             "held_sessions": state_counts.get("HELD", 0),
             "under_analysis_sessions": state_counts.get("UNDER_ANALYSIS", 0),
             "blocked_sessions": state_counts.get("BLOCKED", 0),
+            "expired_sessions": state_counts.get("EXPIRED", 0),
             "total_sessions": sum(state_counts.values()),
             "class_counts": class_counts,
             "active_threat_count": active_threats,
@@ -1797,6 +1823,7 @@ class IDPSEngine:
             "BOT": "#F5A623",
             "AI-AGENT": "#8B5CF6",
             "UNCERTAIN": "#94A3B8",
+            "SYSTEM": "#64748B",
         }
 
         client_coords: Dict[str, Tuple[float, float, float]] = {}

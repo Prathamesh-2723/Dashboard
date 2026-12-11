@@ -169,6 +169,7 @@ class AuthorizationStatus(str, Enum):
     UNKNOWN = "UNKNOWN"
     ALLOWLISTED = "ALLOWLISTED"
     PROHIBITED = "PROHIBITED"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
 
 
 class AutomationPolicyAction(str, Enum):

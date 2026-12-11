@@ -70,6 +70,17 @@ def _render_live_idps_panel(curr_role: str):
             unsafe_allow_html=True,
         )
 
+    is_passive_mode = not bool(caps.get("supports_real_blocking", False))
+    pkt_tile_label = "Observed / Recorded / Passive" if is_passive_mode else "Observed / Recorded / Forwarded"
+    pkt_tile_third = m.get("total_passively_observed_packets", 0) if is_passive_mode else m["total_forwarded_packets"]
+    pkt_tile_sub = (
+        f'Active Fwd: {m["total_forwarded_packets"]:,} (Passive Mode) • Would-Block Alerts: {caps.get("would_block_count", 0):,}'
+        if is_passive_mode
+        else f'Dropped: {m["total_dropped_packets"]:,} • Held Now: {m.get("currently_held_packets", 0):,} • Released: {m["total_released_packets"]:,}'
+    )
+    sys_cnt = cls_counts.get("SYSTEM", 0)
+    exp_cnt = m.get("expired_sessions", m.get("session_states", {}).get("EXPIRED", 0))
+
     st.markdown(
         f'<section aria-label="Real-Time IDPS Operational Status" style="margin-bottom: 1rem;">'
         f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.65rem;">'
@@ -80,9 +91,9 @@ def _render_live_idps_panel(curr_role: str):
         f'</div></div>'
         f'<div class="idps-metric-grid" role="status" aria-live="polite">'
         f'<div class="idps-metric-tile"><div class="idps-metric-label">Live Throughput / PPS</div><div class="idps-metric-value idps-tabular">{m["packets_per_sec"]:.1f} pps</div><div class="idps-metric-sub idps-tabular">In: {_format_bps(m["incoming_bps"])} • Out: {_format_bps(m["outgoing_bps"])} • Total: {_format_bps(m["throughput_bps"])}</div></div>'
-        f'<div class="idps-metric-tile"><div class="idps-metric-label">Observed / Recorded / Forwarded</div><div class="idps-metric-value idps-tabular">{m["total_observed_packets"]:,} / {m.get("total_recorded_packets", 0):,} / {m["total_forwarded_packets"]:,}</div><div class="idps-metric-sub idps-tabular">Dropped: {m["total_dropped_packets"]:,} • Held Now: {m.get("currently_held_packets", 0):,} • Released: {m["total_released_packets"]:,}</div></div>'
-        f'<div class="idps-metric-tile"><div class="idps-metric-label">Live Session States</div><div class="idps-metric-value idps-tabular">{m["active_sessions"]} Active • <span style="color:#F43F5E;">{m["blocked_sessions"]} Blocked</span></div><div class="idps-metric-sub idps-tabular">Suspicious: {m["suspicious_sessions"]} • Held: {m["held_sessions"]} • Analysis: {m["under_analysis_sessions"]}</div></div>'
-        f'<div class="idps-metric-tile"><div class="idps-metric-label">Behavioral Class Mix</div><div class="idps-metric-value idps-tabular">{cls_counts["HUMAN"]}H / {cls_counts["BOT"]}B / {cls_counts["AI-AGENT"]}A</div><div class="idps-metric-sub idps-tabular">Uncertain: {cls_counts["UNCERTAIN"]} • Active Threats: {m["active_threat_count"]}</div></div>'
+        f'<div class="idps-metric-tile"><div class="idps-metric-label">{pkt_tile_label}</div><div class="idps-metric-value idps-tabular">{m["total_observed_packets"]:,} / {m.get("total_recorded_packets", 0):,} / {pkt_tile_third:,}</div><div class="idps-metric-sub idps-tabular">{pkt_tile_sub}</div></div>'
+        f'<div class="idps-metric-tile"><div class="idps-metric-label">Live Session States</div><div class="idps-metric-value idps-tabular">{m["active_sessions"]} Active • <span style="color:#F43F5E;">{m["blocked_sessions"]} Blocked</span></div><div class="idps-metric-sub idps-tabular">Suspicious: {m["suspicious_sessions"]} • Held: {m["held_sessions"]} • Expired: {exp_cnt}</div></div>'
+        f'<div class="idps-metric-tile"><div class="idps-metric-label">Behavioral Class Mix</div><div class="idps-metric-value idps-tabular">{cls_counts["HUMAN"]}H / {cls_counts["BOT"]}B / {cls_counts["AI-AGENT"]}A</div><div class="idps-metric-sub idps-tabular">Uncertain: {cls_counts["UNCERTAIN"]} • Sys/N-A: {sys_cnt} • Threats: {m["active_threat_count"]}</div></div>'
         f'<div class="idps-metric-tile"><div class="idps-metric-label">Latency &amp; Buffers</div><div class="idps-metric-value idps-tabular">{m.get("normal_avg_latency_ms", m["avg_packet_latency_ms"]):.2f} ms</div><div class="idps-metric-sub idps-tabular">Held Avg: {m.get("held_avg_duration_ms", 0.0):.1f}ms • Buf Mem: {buf["memory_utilization_pct"]:.1f}% • Analysis Q: {m["analysis_queue_size"]}</div></div>'
         f'<div class="idps-metric-tile"><div class="idps-metric-label">Recording &amp; PCAP Storage</div><div class="idps-metric-value idps-tabular">{rec.get("queue_utilization_pct", 0.0):.1f}% Q</div><div class="idps-metric-sub idps-tabular">PCAP: {pcap_s.get("storage_utilization_pct", 0.0):.2f}% ({pcap_s.get("file_count", 0)} files) • Losses: {m["capture_losses"]} • Rec Err: {m.get("recording_failures", 0)}</div></div>'
         f'</div>'
@@ -232,6 +243,7 @@ def render_page():
         _render_live_idps_panel(curr_role)
 
     st.markdown("<hr style='border-color:#1E293B; margin: 1.25rem 0;'>", unsafe_allow_html=True)
+    st.caption("Historical Benchmark Dataset (Offline PCAP Captures — Separate from Live Real-Time IDPS Sessions Above)")
 
     # Load historical dataset (preserved existing functionality)
     df = get_dataset()

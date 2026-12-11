@@ -182,6 +182,7 @@ class BehavioralSession:
     window_index: int = 0
     window_start_ts: float = 0.0
     last_ml_eval_ts: float = 0.0
+    last_ml_eval_packet_count: int = 0
 
     def duration_sec(self, now: Optional[float] = None) -> float:
         ref = now if now is not None else max(self.last_activity, self.created_at)
@@ -771,7 +772,7 @@ class SessionManager:
         return counts
 
     def get_class_counts(self) -> Dict[str, int]:
-        counts = {"HUMAN": 0, "BOT": 0, "AI-AGENT": 0, "UNCERTAIN": 0}
+        counts = {"HUMAN": 0, "BOT": 0, "AI-AGENT": 0, "UNCERTAIN": 0, "SYSTEM": 0}
         for sess in self.list_sessions():
             cls = sess.predicted_class if sess.predicted_class in counts else "UNCERTAIN"
             counts[cls] += 1

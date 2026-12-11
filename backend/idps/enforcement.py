@@ -255,6 +255,7 @@ class WinDivertGatewayAdapter(EnforcementAdapter):
         self.layer = layer
 
         self._lock = threading.RLock()
+        self._send_lock = threading.Lock()
         self._handle = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -413,8 +414,9 @@ class WinDivertGatewayAdapter(EnforcementAdapter):
 
     def forward_packet(self, pkt: LivePacket, released_from_buffer: bool = False) -> bool:
         """Re-injects the real intercepted WinDivert packet back into the Windows network stack."""
-        wd_pkt = pkt.intercept_handle
         with self._lock:
+            wd_pkt = pkt.intercept_handle
+            pkt.intercept_handle = None  # Atomic pop prevents duplicate reinjection
             handle = self._handle
         if handle is None or wd_pkt is None:
             pkt.disposition = PacketDisposition.FORWARD_FAILED
@@ -424,8 +426,10 @@ class WinDivertGatewayAdapter(EnforcementAdapter):
             return False
 
         try:
-            handle.send(wd_pkt)
-            pkt.intercept_handle = None
+            with self._send_lock:
+                if self._handle is None:
+                    raise RuntimeError("WinDivert handle closed prior to re-injection")
+                handle.send(wd_pkt)
             pkt.disposition = PacketDisposition.RELEASED if released_from_buffer else PacketDisposition.FORWARDED
             if not pkt.disposition_reason:
                 pkt.disposition_reason = (
@@ -447,11 +451,11 @@ class WinDivertGatewayAdapter(EnforcementAdapter):
 
     def reject_packet(self, pkt: LivePacket, reason: str, blocked_session: bool = False) -> bool:
         """Genuinely drops the intercepted packet by withholding `handle.send()`."""
-        pkt.intercept_handle = None  # Dropping handle prevents re-injection into OS stack!
+        with self._lock:
+            pkt.intercept_handle = None  # Atomic clear prevents any subsequent re-injection
+            self.total_rejected += 1
         pkt.disposition = PacketDisposition.REJECTED_BLOCKED if blocked_session else PacketDisposition.DROPPED
         pkt.disposition_reason = f"[WINDIVERT DROPPED] {reason}"
-        with self._lock:
-            self.total_rejected += 1
         return True
 
     def terminate_flow(self, src_ip: str, dst_ip: str, src_port: int, dst_port: int, protocol: int, reason: str) -> bool:
@@ -463,16 +467,17 @@ class WinDivertGatewayAdapter(EnforcementAdapter):
     def stop(self, timeout: float = 2.0) -> None:
         """Gracefully closes the WinDivert handle and joins the interception thread."""
         self._stop_event.set()
-        with self._lock:
-            handle = self._handle
-            self._handle = None
-            self.os_interception_active = False
-            self.supports_real_blocking = False
-        if handle is not None:
-            try:
-                handle.close()
-            except Exception:
-                pass
+        with self._send_lock:
+            with self._lock:
+                handle = self._handle
+                self._handle = None
+                self.os_interception_active = False
+                self.supports_real_blocking = False
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self.running = False
@@ -808,9 +813,26 @@ class LiveInterfaceCaptureSource:
                 raw = bytes(scapy_pkt)
                 ts = float(getattr(scapy_pkt, "time", time.time()))
                 pkt = decode_raw_packet(raw, timestamp=ts, linktype=1)
-                if pkt is not None:
-                    self.packets_captured += 1
-                    self.on_packet(pkt)
+                if pkt is None:
+                    # Preserve undecodable/non-IPv4 frame for mandatory packet recording
+                    pkt = LivePacket(
+                        timestamp=ts,
+                        src_ip="0.0.0.0",
+                        dst_ip="0.0.0.0",
+                        src_port=0,
+                        dst_port=0,
+                        protocol=0,
+                        protocol_name="RAW",
+                        length=len(raw),
+                        raw_bytes=raw,
+                        parsing_status="DECODE_FAILED",
+                        parsing_error="Captured frame was non-IPv4 or could not be decoded",
+                    )
+                pkt.acquisition_source = "scapy_live"
+                pkt.operating_mode = OperationMode.PASSIVE_MONITORING.value
+                pkt.real_enforcement_capable = False
+                self.packets_captured += 1
+                self.on_packet(pkt)
 
             sniff(
                 iface=self.interface or None,
